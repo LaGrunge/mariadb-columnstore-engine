@@ -1,4 +1,4 @@
-/* Copyright (C) 2021-2022 MariaDB Corporation
+/* Copyright (C) 2021-2026 MariaDB Corporation
 
    This program is free software; you can redistribute it and/or
    modify it under the terms of the GNU General Public License
@@ -26,6 +26,8 @@
 #include <fcntl.h>
 #include "rowstorage.h"
 #include "robin_hood.h"
+#include "messagelog.h"
+#include <sstream>
 
 //#define DISK_AGG_DEBUG
 
@@ -642,15 +644,13 @@ class RowGroupStorage
     fRowGroupOut->setData(curRG);
     fRowGroupOut->resetRowGroup(0);
     fRGDatas.emplace_back(curRG);
-    fMM->acquire(fRowGroupOut->getSizeWithStrings(fMaxRows));
+    fCurRgid = fRGDatas.size() - 1;
+    fLRU->add(fCurRgid);
+    auto sz = observeRGDataSize();
+    fMM->acquire(sz);
   }
 
   ~RowGroupStorage() = default;
-
-  ssize_t getAproxRGSize() const
-  {
-    return fRowGroupOut->getSizeWithStrings(fMaxRows);
-  }
 
   // This shifts data within RGData such that it compacts the non finalized rows
   PosOpos shiftRowsInRowGroup(RGDataUnPtr& rgdata, uint64_t fgid, uint64_t tgid)
@@ -723,7 +723,7 @@ class RowGroupStorage
       {
         fRowGroupOut->setData(fRGDatas[rgid].get());
         // An implicit s2u type cast.
-        int64_t memSz = fRowGroupOut->getSizeWithStrings(fMaxRows);
+        int64_t memSz = observeRGDataSize();
         if (!fMM->acquire(memSz))
         {
           throw logging::IDBExcept(
@@ -859,7 +859,7 @@ class RowGroupStorage
       // set RGData with number of not finalized rows which have been compacted at front of RGData
       fRowGroupOut->setData(rgdata.get());
       fRowGroupOut->setRowCount(pos);
-      int64_t memSz = fRowGroupOut->getSizeWithStrings(fMaxRows);
+      int64_t memSz = observeRGDataSize();
 
       // Release the memory used by the current rgdata from this MemoryManager.
       fMM->release(memSz);
@@ -889,7 +889,7 @@ class RowGroupStorage
       fRGDatas.pop_back();
 
       fRowGroupOut->setData(rgdata.get());
-      fMM->release(fRowGroupOut->getSizeWithStrings(fMaxRows));
+      fMM->release(observeRGDataSize());
       fLRU->remove(rgid);
       if (fRowGroupOut->getRowCount() == 0)
         continue;
@@ -960,7 +960,7 @@ class RowGroupStorage
       return;
     }
     fRowGroupOut->setData(fRGDatas[rgid].get());
-    fMM->release(fRowGroupOut->getSizeWithStrings(fMaxRows));
+    fMM->release(observeRGDataSize());
     fRGDatas[rgid].reset();
   }
 
@@ -1042,6 +1042,7 @@ class RowGroupStorage
           fRowGroupOut->setData(fRGDatas[rgid].get());
           if (fRowGroupOut->getRowCount() < fMaxRows)
           {
+            observeRGDataSize();
             fCurRgid = rgid;
             need_new = false;
             break;
@@ -1052,17 +1053,20 @@ class RowGroupStorage
 
     if (UNLIKELY(need_new))
     {
-      auto memSz = fRowGroupOut->getSizeWithStrings(fMaxRows);
-      if (!fMM->acquire(memSz))
+      auto prevSz = fRGDatas[fCurRgid] ? observeRGDataSize() : getMaxRGDataSize();;
+
+      auto curRG = std::make_unique<RGData>(*fRowGroupOut, fMaxRows);
+      fRowGroupOut->setData(curRG.get());
+      fRowGroupOut->resetRowGroup(0);
+
+      if (!fMM->acquire(prevSz))
       {
         throw logging::IDBExcept(
             logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_AGGREGATION_TOO_BIG),
             logging::ERR_AGGREGATION_TOO_BIG);
       }
-      auto* curRG = new RGData(*fRowGroupOut, fMaxRows);
-      fRowGroupOut->setData(curRG);
-      fRowGroupOut->resetRowGroup(0);
-      fRGDatas.emplace_back(curRG);
+
+      fRGDatas.emplace_back(std::move(curRG));
       fCurRgid = fRGDatas.size() - 1;
     }
 
@@ -1086,8 +1090,7 @@ class RowGroupStorage
 
     while (rgid >= fRGDatas.size())
     {
-      auto memSz = fRowGroupOut->getSizeWithStrings(fMaxRows);
-      if (!fMM->acquire(memSz))
+      if (!fMM->acquire(observeRGDataSize()))
       {
         throw logging::IDBExcept(
             logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_AGGREGATION_TOO_BIG),
@@ -1158,6 +1161,33 @@ class RowGroupStorage
     return false;
   }
 
+  void ensureRGDataPresence()
+  {
+    auto it = fLRU->begin();
+    while (LIKELY(it != fLRU->end()))
+    {
+      uint64_t rgid = *it;
+      ++it;
+      if (UNLIKELY(!fRGDatas[rgid]))
+      {
+        continue;
+      }
+      fRowGroupOut->setData(fRGDatas[rgid].get());
+      fCurRgid = rgid;
+      return;
+    }
+
+    // there is no available RGData, create an empty one
+    auto* newRG = new RGData(*fRowGroupOut, fMaxRows);
+    fRowGroupOut->setData(newRG);
+    fRowGroupOut->resetRowGroup(0);
+    fRGDatas.emplace_back(newRG);
+    auto sz = observeRGDataSize();
+    fMM->acquire(sz);
+    fCurRgid = fRGDatas.size() - 1;
+    fLRU->add(fCurRgid);
+  }
+
   /** @brief Dump all data, clear state and start over */
   void startNewGeneration()
   {
@@ -1171,7 +1201,7 @@ class RowGroupStorage
     fRowGroupOut->setData(curRG);
     fRowGroupOut->resetRowGroup(0);
     fRGDatas.emplace_back(curRG);
-    auto memSz = fRowGroupOut->getSizeWithStrings(fMaxRows);
+    auto memSz = observeRGDataSize();
     if (!fMM->acquire(memSz))
     {
       throw logging::IDBExcept(logging::IDBErrorInfo::instance()->errorMsg(logging::ERR_AGGREGATION_TOO_BIG),
@@ -1270,6 +1300,8 @@ class RowGroupStorage
     ret->fCompressor = fCompressor;
     ret->fDumper.reset(new Dumper(fCompressor, fMM.get()));
     ret->fUseDisk = fUseDisk;
+    ret->fMaxRGDataSize = fMaxRGDataSize;
+    ret->fLog = fLog;
     ret->loadFinalizedInfo();
     return ret;
   }
@@ -1307,7 +1339,20 @@ class RowGroupStorage
     prefixes.emplace_back(buf);
   }
 
+  /// @brief Get lifetime maximum size of RGData
+  RGDataSizeType getMaxRGDataSize() const
+  {
+    return fMaxRGDataSize;
+  }
+
  private:
+  RGDataSizeType observeRGDataSize()
+  {
+    auto sz = fRowGroupOut->getSizeWithStrings(fMaxRows);
+    fMaxRGDataSize = std::max(fMaxRGDataSize, sz);
+    return sz;
+  }
+
   /** @brief Get next available RGData and fill filename of the dump if it's
    *         not in the memory.
    *
@@ -1369,7 +1414,7 @@ class RowGroupStorage
       if (rgdata)
       {
         fRowGroupOut->setData(rgdata.get());
-        int64_t memSz = fRowGroupOut->getSizeWithStrings(fMaxRows);
+        int64_t memSz = observeRGDataSize();
         fMM->release(memSz);
         unlink(makeRGFilename(rgid).c_str());
       }
@@ -1429,6 +1474,11 @@ class RowGroupStorage
       throwIOError(fname, "read", errNo);
     }
 
+    if (fLog)
+    {
+      ++fLog->fRGsRead;
+      fLog->fBytesRead += data.size();
+    }
     messageqcpp::ByteStream bs(reinterpret_cast<uint8_t*>(data.data()), data.size());
 
     if (unlinkDump)
@@ -1438,7 +1488,7 @@ class RowGroupStorage
     assert(bs.length() == 0);
 
     fRowGroupOut->setData(rgdata.get());
-    auto memSz = fRowGroupOut->getSizeWithStrings(fMaxRows);
+    auto memSz = observeRGDataSize();
 
     if (!fMM->acquire(memSz))
     {
@@ -1459,7 +1509,8 @@ class RowGroupStorage
 
     fLRU->remove(rgid);
     fRowGroupOut->setData(rgdata.get());
-    fMM->release(fRowGroupOut->getSizeWithStrings(fMaxRows));
+    auto memSz = observeRGDataSize();
+    fMM->release(memSz);
 
     saveRG(rgid, rgdata.get());
   }
@@ -1480,6 +1531,11 @@ class RowGroupStorage
     if ((errNo = fDumper->write(fname, (char*)bs.buf(), bs.length())) != 0)
     {
       throwIOError(fname, "write", errNo);
+    }
+    if (fLog)
+    {
+      ++fLog->fRGsWritten;
+      fLog->fBytesWritten += bs.length();
     }
   }
 
@@ -1534,6 +1590,8 @@ class RowGroupStorage
   compress::CompressInterface* fCompressor;
   std::unique_ptr<Dumper> fDumper;
   bool fUseDisk;
+  RGDataSizeType fMaxRGDataSize{0};
+  DiskAggLog* fLog{nullptr};  // owned by RowAggStorage
 };
 
 /** @brief Internal data for the hashmap */
@@ -1783,6 +1841,63 @@ RowAggStorage::~RowAggStorage()
   cleanupAll();
 }
 
+void DiskAggLog::log(const std::string& msg) const
+{
+  logging::Message::Args args;
+  args.add("Disk-based aggregation: " + msg);
+  logging::Message m(6);  // "%1%"
+  m.format(args);
+  logging::MessageLog ml(logging::LoggingID(16, fSessionId));
+  ml.logInfoMessage(m);
+}
+
+void DiskAggLog::progress(const char* phase)
+{
+  using namespace std::chrono;
+  const int64_t now = steady_clock::now().time_since_epoch().count();
+  int64_t last = fLastProgress.load(std::memory_order_relaxed);
+  if (now - last < duration_cast<steady_clock::duration>(PROGRESS_INTERVAL).count() ||
+      !fLastProgress.compare_exchange_strong(last, now))
+    return;  // logged recently, or another bucket is logging right now
+
+  std::ostringstream oss;
+  oss << phase << ", " << duration_cast<seconds>(steady_clock::now() - fStart).count() << " s: " << fSpilling
+      << " buckets spilled, " << fGenerations << " new generations, written " << fRGsWritten
+      << " rowgroups / " << (fBytesWritten >> 20) << " MiB, read back " << fRGsRead << " / "
+      << (fBytesRead >> 20) << " MiB";
+  if (fFinalizing)
+    oss << ", final merge " << fFinalized << " of " << fFinalizing << " buckets done, " << fRowsMerged
+        << " rows merged";
+  log(oss.str());
+}
+
+void RowAggStorage::setDiskAggLog(DiskAggLogPtr log)
+{
+  fLog = std::move(log);
+  if (fStorage)
+    fStorage->fLog = fLog.get();
+  if (fRealKeysStorage)
+    fRealKeysStorage->fLog = fLog.get();
+}
+
+void RowAggStorage::noteSpill()
+{
+  if (!fLog)
+    return;
+  if (!fSpilled)
+  {
+    fSpilled = true;
+    if (fLog->fSpilling++ == 0)
+    {
+      std::ostringstream oss;
+      oss << "started spilling to " << fTmpDir << ", free memory " << (fMM->getFree() >> 20) << " MiB of "
+          << (fMM->getConfigured() >> 20) << " MiB";
+      fLog->log(oss.str());
+    }
+  }
+  fLog->progress("aggregating");
+}
+
 bool RowAggStorage::getTargetRow(const Row& row, Row& rowOut)
 {
   uint64_t hash = hashRow(row, fLastKeyCol);
@@ -1808,6 +1923,7 @@ bool RowAggStorage::getTargetRow(const Row& row, uint64_t hash, Row& rowOut)
     {
       fKeysStorage = fStorage.get();
     }
+    setDiskAggLog(fLog);
     fKeysStorage->initRow(fKeyRow);
     reserve(fMaxRows);
   }
@@ -1909,9 +2025,15 @@ void RowAggStorage::dump()
 
   constexpr int64_t freeMemLimit = 50LL * 1024LL * 1024LL;
 
-  const int64_t leaveFree = std::max(RGDataSizeType(freeMemLimit), fNumOfInputRGPerThread * fRowGroupOut->getSizeWithStrings(fMaxRows) * getBucketSize());
+  // Keep room for one more input batch: fNumOfInputRGPerThread rowgroups whose rows may all be new
+  // groups, each needing an output row and a hash bucket. Acquires are not strict with disk
+  // aggregation on, so this loop is what keeps the aggregation within its memory limit.
+  const auto rgSize = getMaxRGDataSize();
+  const int64_t leaveFree =
+      std::max<int64_t>(freeMemLimit, fNumOfInputRGPerThread * rgSize + fMaxRows * getBucketSize());
   uint64_t freeAttempts{0};
   int64_t freeMem = 0;
+  bool hasEvictedRG = false;
   while (true)
   {
     ++freeAttempts;
@@ -1925,6 +2047,18 @@ void RowAggStorage::dump()
 
     if (!success)
       break;
+
+    hasEvictedRG = true;
+  }
+
+  if (hasEvictedRG)
+  {
+    noteSpill();
+    fStorage->ensureRGDataPresence();
+    if (fExtKeys)
+    {
+      fKeysStorage->ensureRGDataPresence();
+    }
   }
 
   const int64_t totalMem = fMM->getConfigured();
@@ -2100,7 +2234,7 @@ void RowAggStorage::increaseSize()
 
   auto freeMem = fMM->getFree();
   if (fEnabledDiskAggregation ||
-      freeMem > (fMM->getUsed() + fCurData->fHashes->memUsage() + fStorage->getAproxRGSize()) * 2)
+      freeMem > static_cast<int64_t>(fMM->getUsed() + fCurData->fHashes->memUsage() + fStorage->getMaxRGDataSize()) * 2)
   {
     if (fCurData->fSize * 2 < maxSize)
     {
@@ -2273,6 +2407,11 @@ void RowAggStorage::startNewGeneration()
     fKeysStorage->startNewGeneration();
 
   ++fGeneration;
+  if (fLog)
+  {
+    ++fLog->fGenerations;
+    noteSpill();
+  }
   fMM->release();
   // reinitialize internal structures
   fCurData->fInfo.reset();
@@ -2322,12 +2461,32 @@ void RowAggStorage::dumpInternalData() const
   close(fd);
 }
 
+RGDataSizeType RowAggStorage::getMaxRGDataSize() const
+{
+  auto sz = fStorage->getMaxRGDataSize();
+  if (fExtKeys)
+  {
+    sz += fKeysStorage->getMaxRGDataSize();
+  }
+  return sz;
+}
+
 void RowAggStorage::finalize(std::function<void(Row&)> mergeFunc, Row& rowOut)
 {
   if (fAggregated || fGeneration == 0 || !fEnabledDiskAggregation)
   {
     cleanup();
     return;
+  }
+
+  uint64_t merged = 0;  // added to fLog->fRowsMerged in batches
+  if (fLog && fLog->fFinalizing++ == 0)
+  {
+    std::ostringstream oss;
+    oss << "final merge starting: " << fGeneration + 1 << " generations in the first bucket, "
+        << fLog->fSpilling << " buckets spilled, written " << fLog->fRGsWritten << " rowgroups / "
+        << (fLog->fBytesWritten >> 20) << " MiB";
+    fLog->log(oss.str());
   }
 
   Row tmpKeyRow;
@@ -2369,8 +2528,8 @@ void RowAggStorage::finalize(std::function<void(Row&)> mergeFunc, Row& rowOut)
     RowGroupStorage* prevKeyRowStorage{nullptr};
 
     // Keep at least 50 MiB free (same floor as dump()), or 2 RGDatas if a row is very wide
-    const int64_t reserve =
-        std::max<int64_t>(50LL << 20, 2LL * static_cast<int64_t>(fRowGroupOut->getDataSize(fMaxRows)));
+    const auto rgSize = getMaxRGDataSize();
+    const int64_t reserve = std::max<int64_t>(50LL << 20, 2LL * static_cast<int64_t>(rgSize));
     // If the round starts below reserve, aim for the starting level: don't let finalize add more
     const int64_t target = std::min(reserve, fMM->getFree());
     for (uint16_t prevGen = 0; prevGen < curGen; ++prevGen)
@@ -2406,6 +2565,13 @@ void RowAggStorage::finalize(std::function<void(Row&)> mergeFunc, Row& rowOut)
           if (fExtKeys) {
             prevRowStorage->dropRGData(rgid - 1);
           }
+        }
+
+        if (UNLIKELY(fLog && (rowidx & 0xFFFF) == 0))
+        {
+          fLog->fRowsMerged += merged;
+          merged = 0;
+          fLog->progress("final merge");
         }
 
         if (prevKeyRowStorage->isFinalized(rowidx))
@@ -2460,6 +2626,7 @@ void RowAggStorage::finalize(std::function<void(Row&)> mergeFunc, Row& rowOut)
         }
         mergeFunc(tmpRow);
         fStorage->markDirty(curidx);
+        ++merged;
         genUpdated = true;
         prevKeyRowStorage->markFinalized(rowidx);
         if (fExtKeys)
@@ -2517,6 +2684,20 @@ void RowAggStorage::finalize(std::function<void(Row&)> mergeFunc, Row& rowOut)
     fKeysStorage = fStorage.get();
 
   fAggregated = true;
+  if (fLog)
+  {
+    fLog->fRowsMerged += merged;
+    if (++fLog->fFinalized == fLog->fFinalizing)
+    {
+      std::ostringstream oss;
+      oss << "final merge done in all " << fLog->fFinalized << " buckets that spilled, "
+          << std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - fLog->fStart)
+                 .count()
+          << " s after the step started: " << fLog->fRowsMerged << " rows merged, read back "
+          << fLog->fRGsRead << " rowgroups / " << (fLog->fBytesRead >> 20) << " MiB";
+      fLog->log(oss.str());
+    }
+  }
 }
 
 void RowAggStorage::loadGeneration(uint16_t gen)
