@@ -1,13 +1,12 @@
 // =============================================================================
-// MariaDB ColumnStore CI pipeline — Woodpecker, generated via Jsonnet.
+// MariaDB ColumnStore CI pipeline — Jsonnet, evaluated by the CI server.
 // =============================================================================
 //
-// Regenerate .woodpecker/*.yml after editing this file:
+// The server reads this file directly: there is no generated YAML to commit
+// or keep in sync.  Check a change locally with `woodpecker-cli lint`.
 //
-//     ./scripts/ci/generate_woodpecker.sh
-//
-// This replaces .drone.jsonnet, removed in the same commit so Drone stops
-// running the old pipeline alongside this one.  The one structural
+// This replaces .drone.jsonnet, which the CI server does not read.  The one
+// structural
 // difference: .drone.jsonnet generated EVERY pipeline of the matrix for
 // BOTH events (`events = ["pull_request", "cron"]`), so a PR paid for the
 // full nightly matrix.  Here the matrix is split by trigger:
@@ -15,22 +14,23 @@
 //   prMatrix       — what every pull request pays for.  Deliberately small.
 //   nightlyMatrix  — the broad matrix (all platforms, extra servers,
 //                    sanitizers, clang/libc++/gcc-toolset, regression,
-//                    upgrade).  Currently EMPTY: nightly is not generated
-//                    yet, only designed for.  Filling this list in is the
-//                    only change needed to turn nightly on.
+//                    upgrade).  Currently EMPTY: only designed for.  Its
+//                    entries need a schedule of their own (see below).
 //
-// Workflow topology (one generated .woodpecker/*.yml per entry):
+// The prMatrix workflows also run every night on the default branch, through
+// their `crons:` below.
+//
+// Workflow topology (one workflow per matrix entry):
 //
 //   1. submodules              — init the engine's own submodules
-//   2. check-jsonnet-ymls-sync — fail early if .woodpecker/*.yml is stale
-//   3. clone-mdb               — clone the server, drop this checkout into
+//   2. clone-mdb               — clone the server, drop this checkout into
 //                                storage/columnstore/columnstore
-//   4. build                   — bootstrap_mcs.sh: build + package MCS
-//   4b. cmapi-build            — build the CMAPI package (parallel with build)
-//   5. createrepo / pkg        — assemble the repo + buildinfo into the
+//   3. build                   — bootstrap_mcs.sh: build + package MCS
+//   3b. cmapi-build            — build the CMAPI package (parallel with build)
+//   4. createrepo / pkg        — assemble the repo + buildinfo into the
 //                                workspace result dir
-//   6. publish-*               — aws s3 sync the result dir to cspkg
-//   7. test groups             — smoke / cmapi / mtr (see testGroups below);
+//   5. publish-*               — aws s3 sync the result dir to cspkg
+//   6. test groups             — smoke / cmapi / mtr (see testGroups below);
 //                                each group is <run> + <log> + publish-<log>
 //
 // Every test group installs the packages the pipeline just published, so
@@ -48,8 +48,7 @@
 //   DRONE_STAGE_MACHINE -> CI_MACHINE
 //   /drone/src          -> $CI_WORKSPACE
 
-// Optional-field accessor.  std.get() would do, but it is jsonnet >= 0.20 and
-// the sync check runs against whatever jsonnet the CI image ships.
+// Optional-field accessor (std.get() needs jsonnet >= 0.20).
 local field(o, k, d) = if std.objectHas(o, k) then o[k] else d;
 
 local current_branch = 'stable-23.10';
@@ -573,6 +572,15 @@ local Pipeline(spec) = {
     platform: 'linux/' + arch,
   },
 
+  // The PR workflows also run every night on the default branch, so the
+  // durations of their stages are measured on the same tree every day (the
+  // baseline the CI server's own features are judged against), and the
+  // compiler cache is warm for the next pull request.  The server owns the
+  // schedule: it reads it from this file on a push to the default branch.
+  [if spec.event == 'pull_request' then 'crons']: {
+    nightly: { schedule: '30 0 * * *' },
+  },
+
   when: [
     if event == 'pull_request'
     then { event: ['pull_request', 'manual'], branch: current_branch }
@@ -597,7 +605,7 @@ local Pipeline(spec) = {
   // reaches the build tree through /mdb, and a step that silently lacked the
   // symlink would fail deep in a build script rather than obviously here.
   local withMdbLink(step) =
-    if std.member(['submodules', 'check-jsonnet-ymls-sync'], step.name)
+    if step.name == 'submodules'
     then step
     else step { commands: linkMdb + step.commands },
 
@@ -613,17 +621,8 @@ local Pipeline(spec) = {
       ],
     },
     {
-      name: 'check-jsonnet-ymls-sync',
-      depends_on: ['submodules'],
-      image: 'alpine/git:2.49.0',
-      commands: [
-        'apk add --no-cache -q bash jsonnet python3 py3-yaml',
-        'bash ./scripts/ci/generate_woodpecker.sh --check',
-      ],
-    },
-    {
       name: 'clone-mdb',
-      depends_on: ['check-jsonnet-ymls-sync'],
+      depends_on: ['submodules'],
       image: 'alpine/git:2.49.0',
         // Bare pass-through + shell defaults: a manual run's custom variables
       // reach the step environment but not Woodpecker's `environment:`
@@ -732,7 +731,7 @@ local Pipeline(spec) = {
         'echo "buildNo: $${CI_PIPELINE_NUMBER}" >> buildinfo.txt',
         'echo "serverBranch: $$SERVER_REF" >> buildinfo.txt',
         'echo "serverRepo: $$SERVER_REMOTE" >> buildinfo.txt',
-        'echo "engineBranch: $${CI_COMMIT_SOURCE_BRANCH}" >> buildinfo.txt',
+        'echo "engineBranch: $${CI_COMMIT_SOURCE_BRANCH:-$${CI_COMMIT_BRANCH}}" >> buildinfo.txt',
         'echo "engineRepo: $${CI_REPO_URL}" >> buildinfo.txt',
         'mv buildinfo.txt ./' + result + '/',
         'yes | cp -vr ./' + result + '/. "$${CI_WORKSPACE}/' + result + '/"',
@@ -764,7 +763,9 @@ local prMatrix = [
 // platform/server sweep, the sanitizer and compiler variants via
 // buildKey/envKey, the `upgrade` and `regression` test groups, the `latest`
 // publish that only fires on `event: 'cron'`).  Turning nightly on is a
-// matter of listing the entries here and regenerating, e.g.:
+// matter of listing the entries here and giving them a schedule: Pipeline()
+// declares `crons:` only for pull_request entries, so a cron entry needs its
+// own (or a cron job in the repository settings), e.g.:
 //
 //   local nightlyMatrix = [
 //     { platform: p, server: '10.6-enterprise', event: 'cron',
@@ -786,4 +787,8 @@ local prMatrix = [
 // ---------------------------------------------------------------------------
 local nightlyMatrix = [];
 
-std.map(Pipeline, prMatrix + nightlyMatrix)
+// The server takes an object of workflows by name.
+{
+  [w.name]: { [k]: w[k] for k in std.objectFields(w) if k != 'name' }
+  for w in std.map(Pipeline, prMatrix + nightlyMatrix)
+}
