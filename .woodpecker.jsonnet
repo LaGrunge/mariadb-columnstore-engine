@@ -22,9 +22,10 @@
 //
 // Workflow topology (one workflow per matrix entry):
 //
+//   0. checkout-server         — the CI server clones MariaDB/server into
+//                                /mdb/<builddir>, then this repository into
+//                                its storage/columnstore/columnstore
 //   1. submodules              — init the engine's own submodules
-//   2. clone-mdb               — clone the server, drop this checkout into
-//                                storage/columnstore/columnstore
 //   3. build                   — bootstrap_mcs.sh: build + package MCS
 //   3b. cmapi-build            — build the CMAPI package (parallel with build)
 //   4. createrepo / pkg        — assemble the repo + buildinfo into the
@@ -55,26 +56,14 @@ local current_branch = 'stable-23.10';
 
 local builddir = 'verylongdirnameforverystrangecpackbehavior';
 
-// The MariaDB build tree lives beside the repo checkout, inside Woodpecker's
-// workspace volume. That volume is created per pipeline run and removed with
-// it, which is exactly what Drone's `{name: "mdb", temp: {}}` gave us: two
-// concurrent runs of the same variant can no longer share (and wipe) one
-// tree, and nothing accumulates on the agent hosts.
-//
-// It is reached through a /mdb symlink rather than by its real path, because
-// /mdb is hardcoded inside the build scripts themselves -- createrepo.sh
-// (which is what caught this), run_regression.sh, run_infer.sh -- and in
-// whatever else grows one later. A symlink keeps every such path working
-// untouched, under Woodpecker and under any other runner. Each step gets a
-// fresh container, so each one that touches the tree has to re-create it;
-// `rm -rf` clears a stale symlink only, never the tree it points at.
+// The MariaDB server tree, with this engine in its place, lives in the
+// workspace volume, which is created per pipeline run and removed with it.
+// Its base is /mdb, which the build scripts themselves hardcode
+// (createrepo.sh, run_regression.sh, run_infer.sh): the CI server clones the
+// server into /mdb/<builddir> (`checkout`) and this repository into
+// storage/columnstore/columnstore inside it (`workspace`).
 local mdbRoot = '/mdb';
-
-local linkMdb = [
-  'mkdir -p "$${CI_WORKSPACE}/../mdb"',
-  'rm -rf /mdb',
-  'ln -s "$${CI_WORKSPACE}/../mdb" /mdb',
-];
+local serverTree = mdbRoot + '/' + builddir;
 
 local get_build_command(command) =
   'bash ' + mdbRoot + '/' + builddir + '/storage/columnstore/columnstore/build/' + command + ' ';
@@ -203,7 +192,7 @@ local sccacheEnv = [
 //
 // spec fields:
 //   platform     — distro image key, e.g. 'ubuntu:26.04'
-//   server       — MariaDB server branch, e.g. '11.8-enterprise'
+//   server       — branch of MariaDB/server to build against, e.g. '11.8'
 //   arch         — 'amd64' (arm64 runners are not wired up yet)
 //   event        — 'pull_request' or 'cron'; drives both the trigger and the
 //                  S3 artefact prefix
@@ -239,13 +228,6 @@ local Pipeline(spec) = {
 
   local packages_url = pkgsUrlRoot + '/' + branchp + eventDir + '/' + server,
   local repo_pkg_url_no_res = pkgsUrlRoot + '/' + branchp + eventDir + '/' + server + '/' + arch + '/',
-
-  local server_remote = if std.endsWith(server, 'enterprise')
-    then 'https://github.com/mariadb-corporation/MariaDBEnterprise'
-    else 'https://github.com/MariaDB/server',
-
-  // MariaDBEnterprise is private and needs a token; MariaDB/server does not.
-  local needsToken = std.endsWith(server, 'enterprise'),
 
   local pipeline = self,
 
@@ -422,14 +404,8 @@ local Pipeline(spec) = {
     depends_on: if std.member(testGroups, 'smoke') then ['smoke'] else ['publish-pkg'],
     image: 'docker:git',
     volumes: [dockerSocket],
-    // Custom pipeline variables from a manual run are exposed as step env
-    // vars but do NOT feed Woodpecker's `environment:` substitution, so the
-    // default is applied in the shell below instead of here.
-    environment: {
-      MTR_FULL_SUITE: '${MTR_FULL_SUITE}',
-    },
+    // MTR_FULL_SUITE is a workflow parameter (see `params` above).
     commands: [
-      ': "$${MTR_FULL_SUITE:=false}"',
       prepareTestContainer(getContainerName('mtr'), true, true, true),
       'apk add bash && ' +
       'timeout ' + mtr_step_timeout + ' ' +
@@ -572,6 +548,26 @@ local Pipeline(spec) = {
     platform: 'linux/' + arch,
   },
 
+  // What a manual run, a cron or the API may set; any other run gets the
+  // defaults.  The server puts them into every step's environment.
+  params: {
+    SERVER_REF: { default: server, description: 'branch or 40-hex commit of MariaDB/server to build against' },
+    MTR_FULL_SUITE: { default: 'false', options: ['false', 'true'], description: 'run the whole MTR suite, not only the CI one' },
+  },
+
+  // The CI server resolves SERVER_REF to one commit per pipeline (every
+  // variant, approval and restart builds the same server, and the pipeline
+  // says when it moved since the last one) and clones it before this
+  // repository, which lands in the server's storage/columnstore/columnstore.
+  workspace: { base: mdbRoot, path: builddir + '/storage/columnstore/columnstore' },
+  checkout: [{
+    repo: 'MariaDB/server',
+    name: 'server',
+    ref: '${SERVER_REF}',
+    path: builddir,
+    submodules: { skip: ['storage/rocksdb/rocksdb', 'wsrep-lib'] },
+  }],
+
   // The PR workflows also run every night on the default branch, so the
   // durations of their stages are measured on the same tree every day (the
   // baseline the CI server's own features are judged against), and the
@@ -601,15 +597,7 @@ local Pipeline(spec) = {
     },
   },
 
-  // Prepended in one place rather than per step: every step but the first two
-  // reaches the build tree through /mdb, and a step that silently lacked the
-  // symlink would fail deep in a build script rather than obviously here.
-  local withMdbLink(step) =
-    if step.name == 'submodules'
-    then step
-    else step { commands: linkMdb + step.commands },
-
-  steps: std.map(withMdbLink, [
+  steps: [
     {
       name: 'submodules',
       image: 'alpine/git:2.49.0',
@@ -617,55 +605,15 @@ local Pipeline(spec) = {
         'git config --global --add safe.directory "$${CI_WORKSPACE}"',
         'git submodule update --init --recursive',
         'git config cmake.update-submodules no',
-        'git rev-parse --abbrev-ref HEAD && git rev-parse HEAD',
-      ],
-    },
-    {
-      name: 'clone-mdb',
-      depends_on: ['submodules'],
-      image: 'alpine/git:2.49.0',
-        // Bare pass-through + shell defaults: a manual run's custom variables
-      // reach the step environment but not Woodpecker's `environment:`
-      // substitution, so defaulting here would silently win over them.
-      environment: {
-        SERVER_REF: '${SERVER_REF}',
-        SERVER_REMOTE: '${SERVER_REMOTE}',
-        SERVER_SHA: '${SERVER_SHA}',
-      } + (if needsToken then { GITHUB_TOKEN: { from_secret: 'github_token' } } else {}),
-      commands: echo_running_on + [
-        ': "$${SERVER_REF:=' + server + '}"',
-        ': "$${SERVER_REMOTE:=' + server_remote + '}"',
-        ': "$${SERVER_SHA:=' + server + '}"',
-        'export SERVER_REF SERVER_REMOTE SERVER_SHA',
-        'echo $$SERVER_REF',
-        'echo $$SERVER_REMOTE',
-        // MariaDBEnterprise is private. Drone injected a netrc into every step
-        // container, so the clone just worked; Woodpecker hands netrc to the
-        // clone plugin only, hence the explicit credential here.  A netrc
-        // (rather than a token-bearing remote URL) keeps the token out of
-        // .git/config, which travels with the build tree, and still covers the
-        // recursive submodule clones, which fetch their own URLs.
-      ] + (if needsToken then [
-        ': "$${GITHUB_TOKEN:?github_token secret is required to clone ' + server_remote + '}"',
-        'printf "machine github.com login x-access-token password %s\\n" "$$GITHUB_TOKEN" > $$HOME/.netrc',
-        'chmod 600 $$HOME/.netrc',
-      ] else []) + [
-        // The volume is reused across runs of this variant; start clean.
-        'rm -rf /mdb/* || true',
-        'mkdir -p ' + mdbRoot + '/' + builddir + ' && cd ' + mdbRoot + '/' + builddir,
-        // Rewrite ssh submodule URLs to https so they go through the netrc too.
-        'git config --global url."https://github.com/".insteadOf git@github.com:',
-        'git -c submodule."storage/rocksdb/rocksdb".update=none -c submodule."wsrep-lib".update=none -c submodule."storage/columnstore/columnstore".update=none clone --recurse-submodules --depth 200 --branch $$SERVER_REF $$SERVER_REMOTE .',
-        'git reset --hard $$SERVER_SHA',
-        'git rev-parse --abbrev-ref HEAD && git rev-parse HEAD',
-        'git config cmake.update-submodules no',
-        'rm -rf storage/columnstore/columnstore',
-        'cp -r "$${CI_WORKSPACE}" ' + mdbRoot + '/' + builddir + '/storage/columnstore/columnstore',
+        // The server's cmake would init its submodules left out, and put
+        // the server's pin of this engine over this checkout.
+        'git -C ' + serverTree + ' config cmake.update-submodules no',
+        'git rev-parse HEAD',
       ],
     },
     {
       name: 'build',
-      depends_on: ['clone-mdb'],
+      depends_on: ['submodules'],
       image: img,
         environment: awsEnv {
         DEBIAN_FRONTEND: 'noninteractive',
@@ -691,7 +639,7 @@ local Pipeline(spec) = {
     },
     {
       name: 'cmapi-build',
-      depends_on: ['clone-mdb'],
+      depends_on: ['submodules'],
       image: img,
         environment: {
         DEBIAN_FRONTEND: 'noninteractive',
@@ -718,19 +666,13 @@ local Pipeline(spec) = {
       name: 'pkg',
       depends_on: ['createrepo'],
       image: 'alpine/git:2.49.0',
-        environment: {
-        SERVER_REF: '${SERVER_REF}',
-        SERVER_REMOTE: '${SERVER_REMOTE}',
-      },
       commands: [
-        ': "$${SERVER_REF:=' + server + '}"',
-        ': "$${SERVER_REMOTE:=' + server_remote + '}"',
         'cd ' + mdbRoot + '/' + builddir,
         'echo "engine: $${CI_COMMIT_SHA}" > buildinfo.txt',
         'echo "server: $$(git rev-parse HEAD)" >> buildinfo.txt',
         'echo "buildNo: $${CI_PIPELINE_NUMBER}" >> buildinfo.txt',
-        'echo "serverBranch: $$SERVER_REF" >> buildinfo.txt',
-        'echo "serverRepo: $$SERVER_REMOTE" >> buildinfo.txt',
+        'echo "serverBranch: $${CI_CHECKOUT_SERVER_REF}" >> buildinfo.txt',
+        'echo "serverRepo: $${CI_CHECKOUT_SERVER_REMOTE}" >> buildinfo.txt',
         'echo "engineBranch: $${CI_COMMIT_SOURCE_BRANCH:-$${CI_COMMIT_BRANCH}}" >> buildinfo.txt',
         'echo "engineRepo: $${CI_REPO_URL}" >> buildinfo.txt',
         'mv buildinfo.txt ./' + result + '/',
@@ -743,7 +685,7 @@ local Pipeline(spec) = {
   ] + [
     pipeline.publish('cmapi-build'),
     pipeline.publish('pkg'),
-  ] + publish_latest_steps + test_steps),
+  ] + publish_latest_steps + test_steps,
 };
 
 // ---------------------------------------------------------------------------
