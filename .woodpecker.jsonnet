@@ -568,15 +568,28 @@ local Pipeline(spec) = {
 
   // What a manual run, a cron or the API may set; any other run gets the
   // defaults.  The server puts them into every step's environment.
-  params: {
+  params: (if needsToken then {
     SERVER_REF: { default: server, description: 'branch or tag of the MariaDB server to build against' },
     SERVER_REMOTE: { default: server_remote, description: 'git URL of the MariaDB server' },
     // The server resolves parameters in the order they come, and jsonnet
     // writes keys alphabetically: SERVER_REF must keep sorting before
     // SERVER_SHA, or this default would be empty.
     SERVER_SHA: { default: '${SERVER_REF}', description: 'commit of the server to build; the tip of SERVER_REF by default' },
+  } else {
+    SERVER_REF: { default: server, description: 'branch or 40-hex commit of the MariaDB server to build against' },
+  }) + {
     MTR_FULL_SUITE: { default: 'false', options: ['false', 'true'], description: 'run the whole MTR suite, not only the CI one' },
   },
+
+  // The public server is checked out by the CI server: it resolves
+  // SERVER_REF to a commit once per pipeline, so every variant, approval
+  // and restart builds the same server, and the pipeline shows when the
+  // server moved since the last one.  Steps get CI_CHECKOUT_SERVER_SHA,
+  // _REF, _REMOTE and _REPO.  The private enterprise server still needs a
+  // token and is cloned by clone-mdb itself.
+  checkout: if needsToken then [] else [
+    { repo: 'MariaDB/server', name: 'server', ref: '${SERVER_REF}' },
+  ],
 
   // The PR workflows also run every night on the default branch, so the
   // durations of their stages are measured on the same tree every day (the
@@ -630,12 +643,16 @@ local Pipeline(spec) = {
       name: 'clone-mdb',
       depends_on: ['submodules'],
       image: 'alpine/git:2.49.0',
-      // SERVER_REF, SERVER_REMOTE and SERVER_SHA are workflow parameters
-      // (see `params` above): every step gets them with their defaults.
+      // The public server comes at the commit the CI server resolved
+      // (`checkout` above); the enterprise one by SERVER_REF, SERVER_REMOTE
+      // and SERVER_SHA, workflow parameters (see `params` above).
       environment: if needsToken then { GITHUB_TOKEN: { from_secret: 'github_token' } } else {},
-      commands: echo_running_on + [
+      commands: echo_running_on + (if needsToken then [
         'echo $$SERVER_REF',
         'echo $$SERVER_REMOTE',
+      ] else [
+        'echo "$${CI_CHECKOUT_SERVER_REPO}@$${CI_CHECKOUT_SERVER_REF} $${CI_CHECKOUT_SERVER_SHA}"',
+      ]) + [
         // MariaDBEnterprise is private. Drone injected a netrc into every step
         // container, so the clone just worked; Woodpecker hands netrc to the
         // clone plugin only, hence the explicit credential here.  A netrc
@@ -652,8 +669,15 @@ local Pipeline(spec) = {
         'mkdir -p ' + mdbRoot + '/' + builddir + ' && cd ' + mdbRoot + '/' + builddir,
         // Rewrite ssh submodule URLs to https so they go through the netrc too.
         'git config --global url."https://github.com/".insteadOf git@github.com:',
+      ] + (if needsToken then [
         'git -c submodule."storage/rocksdb/rocksdb".update=none -c submodule."wsrep-lib".update=none -c submodule."storage/columnstore/columnstore".update=none clone --recurse-submodules --depth 200 --branch $$SERVER_REF $$SERVER_REMOTE .',
         'git reset --hard $$SERVER_SHA',
+      ] else [
+        'git init -q . && git remote add origin "$${CI_CHECKOUT_SERVER_REMOTE}"',
+        'git fetch -q --depth 200 origin "$${CI_CHECKOUT_SERVER_SHA}"',
+        'git checkout -q FETCH_HEAD',
+        'git -c submodule."storage/rocksdb/rocksdb".update=none -c submodule."wsrep-lib".update=none -c submodule."storage/columnstore/columnstore".update=none submodule update --init --recursive',
+      ]) + [
         'git rev-parse --abbrev-ref HEAD && git rev-parse HEAD',
         'git config cmake.update-submodules no',
         'rm -rf storage/columnstore/columnstore',
@@ -720,8 +744,13 @@ local Pipeline(spec) = {
         'echo "engine: $${CI_COMMIT_SHA}" > buildinfo.txt',
         'echo "server: $$(git rev-parse HEAD)" >> buildinfo.txt',
         'echo "buildNo: $${CI_PIPELINE_NUMBER}" >> buildinfo.txt',
+      ] + (if needsToken then [
         'echo "serverBranch: $$SERVER_REF" >> buildinfo.txt',
         'echo "serverRepo: $$SERVER_REMOTE" >> buildinfo.txt',
+      ] else [
+        'echo "serverBranch: $${CI_CHECKOUT_SERVER_REF}" >> buildinfo.txt',
+        'echo "serverRepo: $${CI_CHECKOUT_SERVER_REMOTE}" >> buildinfo.txt',
+      ]) + [
         'echo "engineBranch: $${CI_COMMIT_SOURCE_BRANCH:-$${CI_COMMIT_BRANCH}}" >> buildinfo.txt',
         'echo "engineRepo: $${CI_REPO_URL}" >> buildinfo.txt',
         'mv buildinfo.txt ./' + result + '/',
