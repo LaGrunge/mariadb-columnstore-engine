@@ -422,14 +422,8 @@ local Pipeline(spec) = {
     depends_on: if std.member(testGroups, 'smoke') then ['smoke'] else ['publish-pkg'],
     image: 'docker:git',
     volumes: [dockerSocket],
-    // Custom pipeline variables from a manual run are exposed as step env
-    // vars but do NOT feed Woodpecker's `environment:` substitution, so the
-    // default is applied in the shell below instead of here.
-    environment: {
-      MTR_FULL_SUITE: '${MTR_FULL_SUITE}',
-    },
+    // MTR_FULL_SUITE is a workflow parameter (see `params` above).
     commands: [
-      ': "$${MTR_FULL_SUITE:=false}"',
       prepareTestContainer(getContainerName('mtr'), true, true, true),
       'apk add bash && ' +
       'timeout ' + mtr_step_timeout + ' ' +
@@ -572,6 +566,18 @@ local Pipeline(spec) = {
     platform: 'linux/' + arch,
   },
 
+  // What a manual run, a cron or the API may set; any other run gets the
+  // defaults.  The server puts them into every step's environment.
+  params: {
+    SERVER_REF: { default: server, description: 'branch or tag of the MariaDB server to build against' },
+    SERVER_REMOTE: { default: server_remote, description: 'git URL of the MariaDB server' },
+    // The server resolves parameters in the order they come, and jsonnet
+    // writes keys alphabetically: SERVER_REF must keep sorting before
+    // SERVER_SHA, or this default would be empty.
+    SERVER_SHA: { default: '${SERVER_REF}', description: 'commit of the server to build; the tip of SERVER_REF by default' },
+    MTR_FULL_SUITE: { default: 'false', options: ['false', 'true'], description: 'run the whole MTR suite, not only the CI one' },
+  },
+
   // The PR workflows also run every night on the default branch, so the
   // durations of their stages are measured on the same tree every day (the
   // baseline the CI server's own features are judged against), and the
@@ -624,19 +630,10 @@ local Pipeline(spec) = {
       name: 'clone-mdb',
       depends_on: ['submodules'],
       image: 'alpine/git:2.49.0',
-        // Bare pass-through + shell defaults: a manual run's custom variables
-      // reach the step environment but not Woodpecker's `environment:`
-      // substitution, so defaulting here would silently win over them.
-      environment: {
-        SERVER_REF: '${SERVER_REF}',
-        SERVER_REMOTE: '${SERVER_REMOTE}',
-        SERVER_SHA: '${SERVER_SHA}',
-      } + (if needsToken then { GITHUB_TOKEN: { from_secret: 'github_token' } } else {}),
+      // SERVER_REF, SERVER_REMOTE and SERVER_SHA are workflow parameters
+      // (see `params` above): every step gets them with their defaults.
+      environment: if needsToken then { GITHUB_TOKEN: { from_secret: 'github_token' } } else {},
       commands: echo_running_on + [
-        ': "$${SERVER_REF:=' + server + '}"',
-        ': "$${SERVER_REMOTE:=' + server_remote + '}"',
-        ': "$${SERVER_SHA:=' + server + '}"',
-        'export SERVER_REF SERVER_REMOTE SERVER_SHA',
         'echo $$SERVER_REF',
         'echo $$SERVER_REMOTE',
         // MariaDBEnterprise is private. Drone injected a netrc into every step
@@ -718,13 +715,7 @@ local Pipeline(spec) = {
       name: 'pkg',
       depends_on: ['createrepo'],
       image: 'alpine/git:2.49.0',
-        environment: {
-        SERVER_REF: '${SERVER_REF}',
-        SERVER_REMOTE: '${SERVER_REMOTE}',
-      },
       commands: [
-        ': "$${SERVER_REF:=' + server + '}"',
-        ': "$${SERVER_REMOTE:=' + server_remote + '}"',
         'cd ' + mdbRoot + '/' + builddir,
         'echo "engine: $${CI_COMMIT_SHA}" > buildinfo.txt',
         'echo "server: $$(git rev-parse HEAD)" >> buildinfo.txt',
