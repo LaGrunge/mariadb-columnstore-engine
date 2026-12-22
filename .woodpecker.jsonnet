@@ -14,24 +14,25 @@
 //   prMatrix       — what every pull request pays for.  Deliberately small.
 //   nightlyMatrix  — the broad matrix (all platforms, extra servers,
 //                    sanitizers, clang/libc++/gcc-toolset, regression,
-//                    upgrade).  Currently EMPTY: only designed for.  Its
-//                    entries need a schedule of their own (see below).
+//                    upgrade).  Currently EMPTY: only designed for.
 //
-// The prMatrix workflows also run every night on the default branch, through
-// their `crons:` below.
+// Every workflow also runs nightly on the default branch, through its
+// `crons:` below.
 //
 // Workflow topology (one workflow per matrix entry):
 //
+//   0. checkout-server         — the CI server clones MariaDB/server into
+//                                /mdb/<builddir>, then this repository into
+//                                its storage/columnstore/columnstore
 //   1. submodules              — init the engine's own submodules
-//   2. clone-mdb               — clone the server, drop this checkout into
-//                                storage/columnstore/columnstore
 //   3. build                   — bootstrap_mcs.sh: build + package MCS
 //   3b. cmapi-build            — build the CMAPI package (parallel with build)
 //   4. createrepo / pkg        — assemble the repo + buildinfo into the
 //                                workspace result dir
 //   5. publish-*               — aws s3 sync the result dir to cspkg
 //   6. test groups             — smoke / cmapi / mtr (see testGroups below);
-//                                each group is <run> + <log> + publish-<log>
+//                                each group is <run> + <log> + publish-<log>;
+//                                the last group's logs also after a cancel
 //
 // Every test group installs the packages the pipeline just published, so
 // the publish steps are load-bearing, not just artefact retention.
@@ -45,36 +46,25 @@
 //   DRONE_COMMIT        -> CI_COMMIT_SHA
 //   DRONE_SOURCE_BRANCH -> CI_COMMIT_SOURCE_BRANCH
 //   DRONE_REPO          -> CI_REPO
-//   DRONE_STAGE_MACHINE -> CI_MACHINE
 //   /drone/src          -> $CI_WORKSPACE
-
-// Optional-field accessor (std.get() needs jsonnet >= 0.20).
-local field(o, k, d) = if std.objectHas(o, k) then o[k] else d;
+//
+// ${CI_...} is filled in by the server when it reads this file; $${...} is
+// left to the step's shell.  Only what the server does not know (CI_WORKSPACE,
+// the shell's own variables) and names people choose (branches) need the
+// latter.  $NAME and $(...) are the shell's as they are.
 
 local current_branch = 'stable-23.10';
 
 local builddir = 'verylongdirnameforverystrangecpackbehavior';
 
-// The MariaDB build tree lives beside the repo checkout, inside Woodpecker's
-// workspace volume. That volume is created per pipeline run and removed with
-// it, which is exactly what Drone's `{name: "mdb", temp: {}}` gave us: two
-// concurrent runs of the same variant can no longer share (and wipe) one
-// tree, and nothing accumulates on the agent hosts.
-//
-// It is reached through a /mdb symlink rather than by its real path, because
-// /mdb is hardcoded inside the build scripts themselves -- createrepo.sh
-// (which is what caught this), run_regression.sh, run_infer.sh -- and in
-// whatever else grows one later. A symlink keeps every such path working
-// untouched, under Woodpecker and under any other runner. Each step gets a
-// fresh container, so each one that touches the tree has to re-create it;
-// `rm -rf` clears a stale symlink only, never the tree it points at.
+// The MariaDB server tree, with this engine in its place, lives in the
+// workspace volume, which is created per pipeline run and removed with it.
+// Its base is /mdb, which the build scripts themselves hardcode
+// (createrepo.sh, run_regression.sh, run_infer.sh): the CI server clones the
+// server into /mdb/<builddir> (`checkout`) and this repository into
+// storage/columnstore/columnstore inside it (`workspace`).
 local mdbRoot = '/mdb';
-
-local linkMdb = [
-  'mkdir -p "$${CI_WORKSPACE}/../mdb"',
-  'rm -rf /mdb',
-  'ln -s "$${CI_WORKSPACE}/../mdb" /mdb',
-];
+local serverTree = mdbRoot + '/' + builddir;
 
 local get_build_command(command) =
   'bash ' + mdbRoot + '/' + builddir + '/storage/columnstore/columnstore/build/' + command + ' ';
@@ -96,8 +86,7 @@ local customEnvCommandsMap = {
   'clang-20': clang('20'),
 };
 
-local customEnvCommands(envkey) =
-  if std.objectHas(customEnvCommandsMap, envkey) then customEnvCommandsMap[envkey] else [];
+local customEnvCommands(envkey) = std.get(customEnvCommandsMap, envkey, []);
 
 // 'Regr' variants are the regression half of the split sanitizer stages.
 // Distinct keys give them their own result path, so the two halves
@@ -113,16 +102,14 @@ local customBuildFlagsMap = {
   'gcc-toolset': '--gcc-toolset-for-rocky-8',
 };
 
-local customBuildFlags(buildKey) =
-  if std.objectHas(customBuildFlagsMap, buildKey) then customBuildFlagsMap[buildKey] else '';
+local customBuildFlags(buildKey) = std.get(customBuildFlagsMap, buildKey, '');
 
 // errorprone if we pass --custom-cmake-flags twice, the last one will win
 local customBootstrapParamsMap = {
   //'ubuntu:24.04': "--custom-cmake-flags '-DCOLUMNSTORE_ASAN_FOR_UNITTESTS=YES'",
 };
 
-local customBootstrapParams(platform) =
-  if std.objectHas(customBootstrapParamsMap, platform) then customBootstrapParamsMap[platform] else '';
+local customBootstrapParams(platform) = std.get(customBootstrapParamsMap, platform, '');
 
 local default_upgrade_versions = ['10.6.15-10', '10.6.24-20'];
 local default_arch_versions = {
@@ -141,34 +128,19 @@ local upgrade_test_lists = {
   'ubuntu26.04': default_arch_versions,
 };
 
-// Normalise signal-killed exits (>=128) to 1 so the step records a plain
-// failure instead of a killed status; `failure: ignore` then suppresses
-// pipeline failure while the step itself remains red (visible in the UI).
-local normaliseKilledExit = ' || { ec=$$?; [ $$ec -ge 128 ] && exit 1; exit $$ec; }';
-
-// Per-step hard time limits (seconds). A hung command then fails red with its
-// logs still collected by the corresponding *log step, instead of stalling
-// the stage until the CI-wide limit kills it with no diagnostics.
-local prepare_step_timeout = '1800';  // 30m; package installs normally ~10m
-local smoke_step_timeout = '1800';  // 30m; normally minutes
-local mtr_step_timeout = '18000';  // 5h; ASan full suite runs ~4h sometimes
-local cmapi_step_timeout = '3600';  // 1h; ~15m under ASan
-local upgrade_step_timeout = '3600';  // 1h; normally minutes
-local regression_step_timeout = '10800';  // 3h per regression test: slow for sanitizer builds
-
-// Plain echo, no OSC-8 hyperlink. Drone could emit one because it substituted
-// its ${DRONE_*} vars at config time, leaving the escape sequence safely inside
-// shell single quotes. Here the CI_* vars have to be expanded by the shell at
-// runtime, which needs double quotes -- and the `\\` that OSC-8 needs before the
-// closing quote is collapsed to a single `\` on its way to the shell, so it
-// escaped the quote instead and the step died with "unterminated quoted string".
-// The URL alone carries the same information and survives any quoting, so the
-// escape sequence is not worth the fragility. `$` in the URL is written %24 for
-// the same reason: nothing then needs escaping at all.
-local echo_running_on = [
-  'echo running on $${CI_MACHINE}',
-  'echo "https://us-east-1.console.aws.amazon.com/ec2/home?region=us-east-1#Instances:search=:$${CI_MACHINE};v=3;%24case=tags:true%5C,client:false;%24regex=tags:false%5C,client:false;sort=desc:launchTime"',
-];
+// Time limits.  The server stops a step past its `timeout:` and marks it
+// `timeout`; the *log step after it still collects its logs.  Each limit holds
+// the container's preparation and the test itself.
+local step_timeout = {
+  smoke: '1h',  // normally minutes
+  mtr: '5h30m',  // ASan full suite runs ~4h sometimes
+  cmapi: '1h30m',  // ~15m under ASan
+  upgrade: '1h30m',  // normally minutes
+  regression: '3h30m',  // per regression test: slow for sanitizer builds
+};
+// The preparation keeps a shorter limit of its own inside the step, so that a
+// hung package install does not take the hours meant for the test.
+local prepare_timeout = '1800';  // 30m; package installs normally ~10m
 
 local awsEnv = {
   AWS_ACCESS_KEY_ID: { from_secret: 'aws_access_key_id' },
@@ -190,8 +162,8 @@ local dockerSocket = '/var/run/docker.sock:/var/run/docker.sock';
 // Under them every repository gets its own prefix (<root>/<owner>/<repo>/),
 // so one CI user per repository can be limited to its own objects. The
 // values are shell expansions, resolved when the step runs.
-local pkgsS3Root = '$${STRATIM_PKGS_S3:-s3://cspkg}$${STRATIM_PKGS_S3:+/$${CI_REPO}}';
-local pkgsUrlRoot = '$${STRATIM_PKGS_URL:-https://cspkg.s3.amazonaws.com}$${STRATIM_PKGS_URL:+/$${CI_REPO}}';
+local pkgsS3Root = '$${STRATIM_PKGS_S3:-s3://cspkg}$${STRATIM_PKGS_S3:+/${CI_REPO}}';
+local pkgsUrlRoot = '$${STRATIM_PKGS_URL:-https://cspkg.s3.amazonaws.com}$${STRATIM_PKGS_URL:+/${CI_REPO}}';
 local sccacheEnv = [
   'export SCCACHE_BUCKET="$${STRATIM_SCCACHE_BUCKET:-cs-sccache}"',
   'export SCCACHE_REGION=us-east-1',
@@ -203,7 +175,7 @@ local sccacheEnv = [
 //
 // spec fields:
 //   platform     — distro image key, e.g. 'ubuntu:26.04'
-//   server       — MariaDB server branch, e.g. '11.8-enterprise'
+//   server       — branch of MariaDB/server to build against, e.g. '11.8'
 //   arch         — 'amd64' (arm64 runners are not wired up yet)
 //   event        — 'pull_request' or 'cron'; drives both the trigger and the
 //                  S3 artefact prefix
@@ -217,12 +189,12 @@ local sccacheEnv = [
 local Pipeline(spec) = {
   local platform = spec.platform,
   local server = spec.server,
-  local arch = field(spec, 'arch', 'amd64'),
+  local arch = std.get(spec, 'arch', 'amd64'),
   local event = spec.event,
-  local buildKey = field(spec, 'buildKey', ''),
-  local envKey = field(spec, 'envKey', ''),
-  local testGroups = field(spec, 'testGroups', ['smoke', 'cmapi', 'mtr']),
-  local ignoreFailure = field(spec, 'ignoreFailure', ['test400.sh']),
+  local buildKey = std.get(spec, 'buildKey', ''),
+  local envKey = std.get(spec, 'envKey', ''),
+  local testGroups = std.get(spec, 'testGroups', ['smoke', 'cmapi', 'mtr']),
+  local ignoreFailure = std.get(spec, 'ignoreFailure', ['test400.sh']),
 
   local pkg_format = if std.split(platform, ':')[0] == 'rockylinux' then 'rpm' else 'deb',
   local img = if platform == 'rockylinux:8' then platform else 'detravi/' + std.strReplace(platform, '/', '-'),
@@ -235,17 +207,10 @@ local Pipeline(spec) = {
                  (if buildKey != '' then '_' + buildKey else ''),
 
   local branchp = current_branch + '/',
-  local eventDir = event + '/$${CI_PIPELINE_NUMBER}',
+  local eventDir = event + '/${CI_PIPELINE_NUMBER}',
 
   local packages_url = pkgsUrlRoot + '/' + branchp + eventDir + '/' + server,
   local repo_pkg_url_no_res = pkgsUrlRoot + '/' + branchp + eventDir + '/' + server + '/' + arch + '/',
-
-  local server_remote = if std.endsWith(server, 'enterprise')
-    then 'https://github.com/mariadb-corporation/MariaDBEnterprise'
-    else 'https://github.com/MariaDB/server',
-
-  // MariaDBEnterprise is private and needs a token; MariaDB/server does not.
-  local needsToken = std.endsWith(server, 'enterprise'),
 
   local pipeline = self,
 
@@ -254,7 +219,6 @@ local Pipeline(spec) = {
   // A step whose failure is tolerated must still be visibly red, hence
   // `failure: ignore` rather than a swallowed exit code.
   local tolerate(name) = if ignored(name) then { failure: 'ignore' } else {},
-  local tolerateExit(name) = if ignored(name) then normaliseKilledExit else '',
 
   // Log-collecting steps run whether or not the tested step passed.
   local alwaysRun = { when: [{ status: ['success', 'failure'] }] },
@@ -329,10 +293,10 @@ local Pipeline(spec) = {
   // CI_PIPELINE_NUMBER and bind-mount the same host docker socket, so a bare
   // "smoke<N>" would collide -- and report_test_stage.sh's cleanup trap
   // (docker rm -f) would kill the other workflow's container.
-  local getContainerName(stepname) = stepname + '-' + result + '$${CI_PIPELINE_NUMBER}',
+  local getContainerName(stepname) = stepname + '-' + result + '${CI_PIPELINE_NUMBER}',
 
   local prepareTestContainer(containerName, do_setup, do_install, do_install_builddeps) =
-    'sh -c "apk add bash && timeout ' + prepare_step_timeout + ' ' + get_build_command('prepare_test_container.sh') +
+    'sh -c "apk add bash && timeout ' + prepare_timeout + ' ' + get_build_command('prepare_test_container.sh') +
     ' --container-name ' + containerName +
     ' --docker-image ' + img +
     ' --result-path ' + result +
@@ -352,15 +316,14 @@ local Pipeline(spec) = {
   // ---- test steps -------------------------------------------------------
   smoke:: {
     name: 'smoke',
+    timeout: step_timeout.smoke,
     depends_on: ['publish-pkg'],
     image: 'docker:28.2.2',
     volumes: [dockerSocket],
     commands: [
       prepareTestContainer(getContainerName('smoke'), true, true, true),
-      'timeout ' + smoke_step_timeout + ' ' +
       get_build_command('run_smoke.sh') +
-      ' --container-name ' + getContainerName('smoke') +
-      tolerateExit('smoke'),
+      ' --container-name ' + getContainerName('smoke'),
     ],
   } + tolerate('smoke'),
 
@@ -374,6 +337,7 @@ local Pipeline(spec) = {
 
   cmapitest:: {
     name: 'cmapi-test',
+    timeout: step_timeout.cmapi,
     depends_on: ['publish-cmapi-build'],
     image: 'docker:git',
     volumes: [dockerSocket],
@@ -383,11 +347,9 @@ local Pipeline(spec) = {
     commands: [
       prepareTestContainer(getContainerName('cmapi'), true, true, true),
       'apk add bash && ' +
-      'timeout ' + cmapi_step_timeout + ' ' +
       get_build_command('run_cmapi_test.sh') +
       ' --container-name ' + getContainerName('cmapi') +
-      ' --pkg-format ' + pkg_format +
-      tolerateExit('cmapi-test'),
+      ' --pkg-format ' + pkg_format,
     ],
   } + tolerate('cmapi-test'),
 
@@ -414,6 +376,7 @@ local Pipeline(spec) = {
 
   mtr:: {
     name: 'mtr',
+    timeout: step_timeout.mtr,
     // Serialised behind smoke on purpose: both drive a container on the same
     // runner, and a broken build should surface as a smoke failure first.
     // Guarded like regression's mtr dependency: a testGroups list without
@@ -422,25 +385,17 @@ local Pipeline(spec) = {
     depends_on: if std.member(testGroups, 'smoke') then ['smoke'] else ['publish-pkg'],
     image: 'docker:git',
     volumes: [dockerSocket],
-    // Custom pipeline variables from a manual run are exposed as step env
-    // vars but do NOT feed Woodpecker's `environment:` substitution, so the
-    // default is applied in the shell below instead of here.
-    environment: {
-      MTR_FULL_SUITE: '${MTR_FULL_SUITE}',
-    },
+    // MTR_FULL_SUITE is a workflow parameter (see `params` above).
     commands: [
-      ': "$${MTR_FULL_SUITE:=false}"',
       prepareTestContainer(getContainerName('mtr'), true, true, true),
       'apk add bash && ' +
-      'timeout ' + mtr_step_timeout + ' ' +
       get_build_command('run_mtr.sh') +
       ' --container-name ' + getContainerName('mtr') +
       ' --distro ' + platform +
       ' --run-as-extern' +
       ' --triggering-event ' + event +
-      ' --full-mtr $${MTR_FULL_SUITE}' +
-      (if std.endsWith(result, 'ASan') then ' --run-as-extern' else '') +
-      tolerateExit('mtr'),
+      ' --full-mtr ${MTR_FULL_SUITE}' +
+      (if std.endsWith(result, 'ASan') then ' --run-as-extern' else ''),
     ],
   } + tolerate('mtr'),
 
@@ -454,6 +409,7 @@ local Pipeline(spec) = {
 
   upgrade(version):: {
     name: 'upgrade-test-from-' + version,
+    timeout: step_timeout.upgrade,
     depends_on: ['publish-pkg', 'publish-cmapi-build'],
     image: 'docker:28.2.2',
     volumes: [dockerSocket],
@@ -462,13 +418,12 @@ local Pipeline(spec) = {
     },
     commands: [
       prepareTestContainer(getContainerName('upgrade') + version, false, false, false),
-      'timeout ' + upgrade_step_timeout + ' ' +
       execInnerDocker(
         'bash -c "./upgrade_setup_' + pkg_format + '.sh ' +
         version + ' ' + result + ' ' + arch + ' ' + repo_pkg_url_no_res +
         ' $${UPGRADE_TOKEN} ' + server + '"',
         getContainerName('upgrade') + version
-      ) + tolerateExit('upgrade'),
+      ),
     ],
   } + tolerate('upgrade'),
 
@@ -485,6 +440,7 @@ local Pipeline(spec) = {
 
   regression(name, depends_on):: {
     name: name,
+    timeout: step_timeout.regression,
     depends_on: depends_on,
     image: 'docker:git',
     volumes: [dockerSocket],
@@ -498,20 +454,18 @@ local Pipeline(spec) = {
       // REGRESSION_REF can be empty if there is no appropriate branch in the
       // regression repository; then try a branch named as the one we PR,
       // and finally fall back to the engine branch.
-      'export REGRESSION_REF=$${REGRESSION_REF:-$$(git ls-remote https://github.com/mariadb-corporation/mariadb-columnstore-regression-test --h --sort origin "refs/heads/$${CI_COMMIT_SOURCE_BRANCH}" | sed "s#.*refs/heads/##")}',
-      'export REGRESSION_REF=$${REGRESSION_REF:-$$REGRESSION_REF_AUX}',
-      'echo "$$REGRESSION_REF"',
+      'export REGRESSION_REF=$${REGRESSION_REF:-$(git ls-remote https://github.com/mariadb-corporation/mariadb-columnstore-regression-test --h --sort origin "refs/heads/$${CI_COMMIT_SOURCE_BRANCH}" | sed "s#.*refs/heads/##")}',
+      'export REGRESSION_REF=$${REGRESSION_REF:-$REGRESSION_REF_AUX}',
+      'echo "$REGRESSION_REF"',
 
       'apk add bash && ' +
-      'timeout ' + regression_step_timeout + ' ' +
       get_build_command('run_regression.sh') +
       ' --container-name ' + getContainerName('regression') +
       ' --test-name ' + name +
       (if ignored(name) || ignored('regression') then ' --ignore-cores' else '') +
       ' --distro ' + platform +
-      ' --regression-branch $$REGRESSION_REF' +
-      ' --regression-timeout $${REGRESSION_TIMEOUT}' +
-      (if ignored(name) || ignored('regression') then normaliseKilledExit else ''),
+      ' --regression-branch $REGRESSION_REF' +
+      ' --regression-timeout $${REGRESSION_TIMEOUT}',
     ],
   } + alwaysRun + (if ignored(name) || ignored('regression') then { failure: 'ignore' } else {}),
 
@@ -524,11 +478,22 @@ local Pipeline(spec) = {
   } + alwaysRun + tolerate('regression'),
 
   // ---- test step groups -------------------------------------------------
-  local smoke_steps = [pipeline.smoke, pipeline.smokelog, pipeline.publish('smokelog')],
-  local cmapi_steps = [pipeline.cmapitest, pipeline.cmapilog, pipeline.publish('cmapilog')] +
+  // The log step of a group also removes its test container.  In the last
+  // group both log steps are finalizers: they run after a cancel and after the
+  // workflow's own timeout too.  The groups before it keep theirs in place,
+  // as finalizers wait for all other steps: their logs would come, and their
+  // containers go, only once the last group is done.
+  // The timeouts add up to the hour the server gives finalizers at most.
+  local logSteps(group, log) =
+    if group == testGroups[std.length(testGroups) - 1]
+    then [log { on_finish: true, timeout: '45m' }, pipeline.publish(log.name) { on_finish: true, timeout: '15m' }]
+    else [log, pipeline.publish(log.name)],
+
+  local smoke_steps = [pipeline.smoke] + logSteps('smoke', pipeline.smokelog),
+  local cmapi_steps = [pipeline.cmapitest] + logSteps('cmapi', pipeline.cmapilog) +
                       (if platform == 'rockylinux:9' && arch == 'amd64' && server == '10.6-enterprise'
                        then [pipeline.mcs_cli_docs_check] else []),
-  local mtr_steps = [pipeline.mtr, pipeline.mtrlog, pipeline.publish('mtrlog')],
+  local mtr_steps = [pipeline.mtr] + logSteps('mtr', pipeline.mtrlog),
   // The regression chain is serial: the first test waits for the given
   // dependencies, every other test waits for the previous one.  When mtr also
   // runs, regression additionally waits for it, serialising the two heavy
@@ -541,11 +506,11 @@ local Pipeline(spec) = {
                           if i == 0 then regression_first_deps else [regression_tests[i - 1]])
       for i in indexes(regression_tests)
     ] +
-    [pipeline.regressionlog, pipeline.publish('regressionlog')],
+    logSteps('regression', pipeline.regressionlog),
   local upgrade_steps =
     [pipeline.upgrade(mdb_server_versions[i]) for i in indexes(mdb_server_versions)] +
     (if std.length(mdb_server_versions) == 0 then []
-     else [pipeline.upgradelog, pipeline.publish('upgradelog')]),
+     else logSteps('upgrade', pipeline.upgradelog)),
 
   local groupSteps = {
     smoke: smoke_steps,
@@ -572,21 +537,38 @@ local Pipeline(spec) = {
     platform: 'linux/' + arch,
   },
 
-  // The PR workflows also run every night on the default branch, so the
-  // durations of their stages are measured on the same tree every day (the
-  // baseline the CI server's own features are judged against), and the
-  // compiler cache is warm for the next pull request.  The server owns the
-  // schedule: it reads it from this file on a push to the default branch.
-  [if spec.event == 'pull_request' then 'crons']: {
+  // What a manual run, a cron or the API may set; any other run gets the
+  // defaults.  The server puts them into every step's environment.
+  params: {
+    SERVER_REF: { default: server, description: 'branch or 40-hex commit of MariaDB/server to build against' },
+    MTR_FULL_SUITE: { default: 'false', options: ['false', 'true'], description: 'run the whole MTR suite, not only the CI one' },
+  },
+
+  // The CI server resolves SERVER_REF to one commit per pipeline (every
+  // variant, approval and restart builds the same server, and the pipeline
+  // says when it moved since the last one) and clones it before this
+  // repository, which lands in the server's storage/columnstore/columnstore.
+  workspace: { base: mdbRoot, path: builddir + '/storage/columnstore/columnstore' },
+  checkout: [{
+    repo: 'MariaDB/server',
+    name: 'server',
+    ref: '${SERVER_REF}',
+    path: builddir,
+    submodules: { skip: ['storage/rocksdb/rocksdb', 'wsrep-lib'] },
+  }],
+
+  // Every workflow also runs nightly on the default branch.  For the PR ones
+  // that measures their stages on the same tree every day (the baseline the CI
+  // server's own features are judged against) and keeps the compiler cache warm
+  // for the next pull request.  The server owns the schedule: it reads it from
+  // this file on a push to the default branch.
+  crons: {
     nightly: { schedule: '30 0 * * *' },
   },
 
   when: [
     if event == 'pull_request'
     then { event: ['pull_request', 'manual'], branch: current_branch }
-    // NB: no `cron:` key, so a cron pipeline here matches ANY cron job
-    // configured for the repo. Add `cron: '<job name>'` once more than one
-    // schedule exists (Woodpecker matches the job name literally).
     else { event: ['cron'], branch: current_branch },
   ],
 
@@ -601,15 +583,7 @@ local Pipeline(spec) = {
     },
   },
 
-  // Prepended in one place rather than per step: every step but the first two
-  // reaches the build tree through /mdb, and a step that silently lacked the
-  // symlink would fail deep in a build script rather than obviously here.
-  local withMdbLink(step) =
-    if step.name == 'submodules'
-    then step
-    else step { commands: linkMdb + step.commands },
-
-  steps: std.map(withMdbLink, [
+  steps: [
     {
       name: 'submodules',
       image: 'alpine/git:2.49.0',
@@ -617,62 +591,22 @@ local Pipeline(spec) = {
         'git config --global --add safe.directory "$${CI_WORKSPACE}"',
         'git submodule update --init --recursive',
         'git config cmake.update-submodules no',
-        'git rev-parse --abbrev-ref HEAD && git rev-parse HEAD',
-      ],
-    },
-    {
-      name: 'clone-mdb',
-      depends_on: ['submodules'],
-      image: 'alpine/git:2.49.0',
-        // Bare pass-through + shell defaults: a manual run's custom variables
-      // reach the step environment but not Woodpecker's `environment:`
-      // substitution, so defaulting here would silently win over them.
-      environment: {
-        SERVER_REF: '${SERVER_REF}',
-        SERVER_REMOTE: '${SERVER_REMOTE}',
-        SERVER_SHA: '${SERVER_SHA}',
-      } + (if needsToken then { GITHUB_TOKEN: { from_secret: 'github_token' } } else {}),
-      commands: echo_running_on + [
-        ': "$${SERVER_REF:=' + server + '}"',
-        ': "$${SERVER_REMOTE:=' + server_remote + '}"',
-        ': "$${SERVER_SHA:=' + server + '}"',
-        'export SERVER_REF SERVER_REMOTE SERVER_SHA',
-        'echo $$SERVER_REF',
-        'echo $$SERVER_REMOTE',
-        // MariaDBEnterprise is private. Drone injected a netrc into every step
-        // container, so the clone just worked; Woodpecker hands netrc to the
-        // clone plugin only, hence the explicit credential here.  A netrc
-        // (rather than a token-bearing remote URL) keeps the token out of
-        // .git/config, which travels with the build tree, and still covers the
-        // recursive submodule clones, which fetch their own URLs.
-      ] + (if needsToken then [
-        ': "$${GITHUB_TOKEN:?github_token secret is required to clone ' + server_remote + '}"',
-        'printf "machine github.com login x-access-token password %s\\n" "$$GITHUB_TOKEN" > $$HOME/.netrc',
-        'chmod 600 $$HOME/.netrc',
-      ] else []) + [
-        // The volume is reused across runs of this variant; start clean.
-        'rm -rf /mdb/* || true',
-        'mkdir -p ' + mdbRoot + '/' + builddir + ' && cd ' + mdbRoot + '/' + builddir,
-        // Rewrite ssh submodule URLs to https so they go through the netrc too.
-        'git config --global url."https://github.com/".insteadOf git@github.com:',
-        'git -c submodule."storage/rocksdb/rocksdb".update=none -c submodule."wsrep-lib".update=none -c submodule."storage/columnstore/columnstore".update=none clone --recurse-submodules --depth 200 --branch $$SERVER_REF $$SERVER_REMOTE .',
-        'git reset --hard $$SERVER_SHA',
-        'git rev-parse --abbrev-ref HEAD && git rev-parse HEAD',
-        'git config cmake.update-submodules no',
-        'rm -rf storage/columnstore/columnstore',
-        'cp -r "$${CI_WORKSPACE}" ' + mdbRoot + '/' + builddir + '/storage/columnstore/columnstore',
+        // The server's cmake would init its submodules left out, and put
+        // the server's pin of this engine over this checkout.
+        'git -C ' + serverTree + ' config cmake.update-submodules no',
+        'git rev-parse HEAD',
       ],
     },
     {
       name: 'build',
-      depends_on: ['clone-mdb'],
+      depends_on: ['submodules'],
       image: img,
         environment: awsEnv {
         DEBIAN_FRONTEND: 'noninteractive',
       },
       // errorprone if we pass --custom-cmake-flags twice, the last one will win
       commands: ['mkdir ' + mdbRoot + '/' + builddir + '/' + result] + sccacheEnv + [
-                  'export SCCACHE_S3_KEY_PREFIX="$${STRATIM_SCCACHE_BUCKET:+sccache/$${CI_REPO}/}' +
+                  'export SCCACHE_S3_KEY_PREFIX="$${STRATIM_SCCACHE_BUCKET:+sccache/${CI_REPO}/}' +
                   result + current_branch + server + arch + '"',
                 ] +
                 customEnvCommands(envKey) +
@@ -691,18 +625,13 @@ local Pipeline(spec) = {
     },
     {
       name: 'cmapi-build',
-      depends_on: ['clone-mdb'],
+      depends_on: ['submodules'],
       image: img,
         environment: {
         DEBIAN_FRONTEND: 'noninteractive',
+        CMAPI_GIT_REVISION: '${CI_COMMIT_SHA}',
       },
       commands: [
-        // Exported here rather than set in `environment:`: values there are
-        // substituted at config-parse time only, so a $$-escaped CI_* var
-        // would reach build_cmapi.sh as the literal string "${CI_COMMIT_SHA}"
-        // and get baked into the package version. In a command the shell
-        // expands it against the CI_* vars Woodpecker injects at runtime.
-        'export CMAPI_GIT_REVISION="$${CI_COMMIT_SHA}"',
         get_build_command('build_cmapi.sh') + ' --distro ' + platform,
       ],
     },
@@ -718,21 +647,15 @@ local Pipeline(spec) = {
       name: 'pkg',
       depends_on: ['createrepo'],
       image: 'alpine/git:2.49.0',
-        environment: {
-        SERVER_REF: '${SERVER_REF}',
-        SERVER_REMOTE: '${SERVER_REMOTE}',
-      },
       commands: [
-        ': "$${SERVER_REF:=' + server + '}"',
-        ': "$${SERVER_REMOTE:=' + server_remote + '}"',
         'cd ' + mdbRoot + '/' + builddir,
-        'echo "engine: $${CI_COMMIT_SHA}" > buildinfo.txt',
-        'echo "server: $$(git rev-parse HEAD)" >> buildinfo.txt',
-        'echo "buildNo: $${CI_PIPELINE_NUMBER}" >> buildinfo.txt',
-        'echo "serverBranch: $$SERVER_REF" >> buildinfo.txt',
-        'echo "serverRepo: $$SERVER_REMOTE" >> buildinfo.txt',
+        'echo "engine: ${CI_COMMIT_SHA}" > buildinfo.txt',
+        'echo "server: $(git rev-parse HEAD)" >> buildinfo.txt',
+        'echo "buildNo: ${CI_PIPELINE_NUMBER}" >> buildinfo.txt',
+        'echo "serverBranch: $${CI_CHECKOUT_SERVER_REF}" >> buildinfo.txt',
+        'echo "serverRepo: $${CI_CHECKOUT_SERVER_REMOTE}" >> buildinfo.txt',
         'echo "engineBranch: $${CI_COMMIT_SOURCE_BRANCH:-$${CI_COMMIT_BRANCH}}" >> buildinfo.txt',
-        'echo "engineRepo: $${CI_REPO_URL}" >> buildinfo.txt',
+        'echo "engineRepo: ${CI_REPO_URL}" >> buildinfo.txt',
         'mv buildinfo.txt ./' + result + '/',
         'yes | cp -vr ./' + result + '/. "$${CI_WORKSPACE}/' + result + '/"',
         'ls -l "$${CI_WORKSPACE}/' + result + '"',
@@ -743,7 +666,7 @@ local Pipeline(spec) = {
   ] + [
     pipeline.publish('cmapi-build'),
     pipeline.publish('pkg'),
-  ] + publish_latest_steps + test_steps),
+  ] + publish_latest_steps + test_steps,
 };
 
 // ---------------------------------------------------------------------------
@@ -763,9 +686,7 @@ local prMatrix = [
 // platform/server sweep, the sanitizer and compiler variants via
 // buildKey/envKey, the `upgrade` and `regression` test groups, the `latest`
 // publish that only fires on `event: 'cron'`).  Turning nightly on is a
-// matter of listing the entries here and giving them a schedule: Pipeline()
-// declares `crons:` only for pull_request entries, so a cron entry needs its
-// own (or a cron job in the repository settings), e.g.:
+// matter of listing the entries here, e.g.:
 //
 //   local nightlyMatrix = [
 //     { platform: p, server: '10.6-enterprise', event: 'cron',
