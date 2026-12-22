@@ -47,6 +47,11 @@
 //   DRONE_SOURCE_BRANCH -> CI_COMMIT_SOURCE_BRANCH
 //   DRONE_REPO          -> CI_REPO
 //   /drone/src          -> $CI_WORKSPACE
+//
+// ${CI_...} is filled in by the server when it reads this file; $${...} is
+// left to the step's shell.  Only what the server does not know (CI_WORKSPACE,
+// the shell's own variables) and names people choose (branches) need the
+// latter.  $NAME and $(...) are the shell's as they are.
 
 local current_branch = 'stable-23.10';
 
@@ -126,7 +131,7 @@ local upgrade_test_lists = {
 // Normalise signal-killed exits (>=128) to 1 so the step records a plain
 // failure instead of a killed status; `failure: ignore` then suppresses
 // pipeline failure while the step itself remains red (visible in the UI).
-local normaliseKilledExit = ' || { ec=$$?; [ $$ec -ge 128 ] && exit 1; exit $$ec; }';
+local normaliseKilledExit = ' || { ec=$?; [ $ec -ge 128 ] && exit 1; exit $ec; }';
 
 // Per-step hard time limits (seconds). A hung command then fails red with its
 // logs still collected by the corresponding *log step, instead of stalling
@@ -158,8 +163,8 @@ local dockerSocket = '/var/run/docker.sock:/var/run/docker.sock';
 // Under them every repository gets its own prefix (<root>/<owner>/<repo>/),
 // so one CI user per repository can be limited to its own objects. The
 // values are shell expansions, resolved when the step runs.
-local pkgsS3Root = '$${STRATIM_PKGS_S3:-s3://cspkg}$${STRATIM_PKGS_S3:+/$${CI_REPO}}';
-local pkgsUrlRoot = '$${STRATIM_PKGS_URL:-https://cspkg.s3.amazonaws.com}$${STRATIM_PKGS_URL:+/$${CI_REPO}}';
+local pkgsS3Root = '$${STRATIM_PKGS_S3:-s3://cspkg}$${STRATIM_PKGS_S3:+/${CI_REPO}}';
+local pkgsUrlRoot = '$${STRATIM_PKGS_URL:-https://cspkg.s3.amazonaws.com}$${STRATIM_PKGS_URL:+/${CI_REPO}}';
 local sccacheEnv = [
   'export SCCACHE_BUCKET="$${STRATIM_SCCACHE_BUCKET:-cs-sccache}"',
   'export SCCACHE_REGION=us-east-1',
@@ -203,7 +208,7 @@ local Pipeline(spec) = {
                  (if buildKey != '' then '_' + buildKey else ''),
 
   local branchp = current_branch + '/',
-  local eventDir = event + '/$${CI_PIPELINE_NUMBER}',
+  local eventDir = event + '/${CI_PIPELINE_NUMBER}',
 
   local packages_url = pkgsUrlRoot + '/' + branchp + eventDir + '/' + server,
   local repo_pkg_url_no_res = pkgsUrlRoot + '/' + branchp + eventDir + '/' + server + '/' + arch + '/',
@@ -290,7 +295,7 @@ local Pipeline(spec) = {
   // CI_PIPELINE_NUMBER and bind-mount the same host docker socket, so a bare
   // "smoke<N>" would collide -- and report_test_stage.sh's cleanup trap
   // (docker rm -f) would kill the other workflow's container.
-  local getContainerName(stepname) = stepname + '-' + result + '$${CI_PIPELINE_NUMBER}',
+  local getContainerName(stepname) = stepname + '-' + result + '${CI_PIPELINE_NUMBER}',
 
   local prepareTestContainer(containerName, do_setup, do_install, do_install_builddeps) =
     'sh -c "apk add bash && timeout ' + prepare_step_timeout + ' ' + get_build_command('prepare_test_container.sh') +
@@ -393,7 +398,7 @@ local Pipeline(spec) = {
       ' --distro ' + platform +
       ' --run-as-extern' +
       ' --triggering-event ' + event +
-      ' --full-mtr $${MTR_FULL_SUITE}' +
+      ' --full-mtr ${MTR_FULL_SUITE}' +
       (if std.endsWith(result, 'ASan') then ' --run-as-extern' else '') +
       tolerateExit('mtr'),
     ],
@@ -453,9 +458,9 @@ local Pipeline(spec) = {
       // REGRESSION_REF can be empty if there is no appropriate branch in the
       // regression repository; then try a branch named as the one we PR,
       // and finally fall back to the engine branch.
-      'export REGRESSION_REF=$${REGRESSION_REF:-$$(git ls-remote https://github.com/mariadb-corporation/mariadb-columnstore-regression-test --h --sort origin "refs/heads/$${CI_COMMIT_SOURCE_BRANCH}" | sed "s#.*refs/heads/##")}',
-      'export REGRESSION_REF=$${REGRESSION_REF:-$$REGRESSION_REF_AUX}',
-      'echo "$$REGRESSION_REF"',
+      'export REGRESSION_REF=$${REGRESSION_REF:-$(git ls-remote https://github.com/mariadb-corporation/mariadb-columnstore-regression-test --h --sort origin "refs/heads/$${CI_COMMIT_SOURCE_BRANCH}" | sed "s#.*refs/heads/##")}',
+      'export REGRESSION_REF=$${REGRESSION_REF:-$REGRESSION_REF_AUX}',
+      'echo "$REGRESSION_REF"',
 
       'apk add bash && ' +
       'timeout ' + regression_step_timeout + ' ' +
@@ -464,7 +469,7 @@ local Pipeline(spec) = {
       ' --test-name ' + name +
       (if ignored(name) || ignored('regression') then ' --ignore-cores' else '') +
       ' --distro ' + platform +
-      ' --regression-branch $$REGRESSION_REF' +
+      ' --regression-branch $REGRESSION_REF' +
       ' --regression-timeout $${REGRESSION_TIMEOUT}' +
       (if ignored(name) || ignored('regression') then normaliseKilledExit else ''),
     ],
@@ -599,7 +604,7 @@ local Pipeline(spec) = {
       },
       // errorprone if we pass --custom-cmake-flags twice, the last one will win
       commands: ['mkdir ' + mdbRoot + '/' + builddir + '/' + result] + sccacheEnv + [
-                  'export SCCACHE_S3_KEY_PREFIX="$${STRATIM_SCCACHE_BUCKET:+sccache/$${CI_REPO}/}' +
+                  'export SCCACHE_S3_KEY_PREFIX="$${STRATIM_SCCACHE_BUCKET:+sccache/${CI_REPO}/}' +
                   result + current_branch + server + arch + '"',
                 ] +
                 customEnvCommands(envKey) +
@@ -622,14 +627,9 @@ local Pipeline(spec) = {
       image: img,
         environment: {
         DEBIAN_FRONTEND: 'noninteractive',
+        CMAPI_GIT_REVISION: '${CI_COMMIT_SHA}',
       },
       commands: [
-        // Exported here rather than set in `environment:`: values there are
-        // substituted at config-parse time only, so a $$-escaped CI_* var
-        // would reach build_cmapi.sh as the literal string "${CI_COMMIT_SHA}"
-        // and get baked into the package version. In a command the shell
-        // expands it against the CI_* vars Woodpecker injects at runtime.
-        'export CMAPI_GIT_REVISION="$${CI_COMMIT_SHA}"',
         get_build_command('build_cmapi.sh') + ' --distro ' + platform,
       ],
     },
@@ -647,13 +647,13 @@ local Pipeline(spec) = {
       image: 'alpine/git:2.49.0',
       commands: [
         'cd ' + mdbRoot + '/' + builddir,
-        'echo "engine: $${CI_COMMIT_SHA}" > buildinfo.txt',
-        'echo "server: $$(git rev-parse HEAD)" >> buildinfo.txt',
-        'echo "buildNo: $${CI_PIPELINE_NUMBER}" >> buildinfo.txt',
+        'echo "engine: ${CI_COMMIT_SHA}" > buildinfo.txt',
+        'echo "server: $(git rev-parse HEAD)" >> buildinfo.txt',
+        'echo "buildNo: ${CI_PIPELINE_NUMBER}" >> buildinfo.txt',
         'echo "serverBranch: $${CI_CHECKOUT_SERVER_REF}" >> buildinfo.txt',
         'echo "serverRepo: $${CI_CHECKOUT_SERVER_REMOTE}" >> buildinfo.txt',
         'echo "engineBranch: $${CI_COMMIT_SOURCE_BRANCH:-$${CI_COMMIT_BRANCH}}" >> buildinfo.txt',
-        'echo "engineRepo: $${CI_REPO_URL}" >> buildinfo.txt',
+        'echo "engineRepo: ${CI_REPO_URL}" >> buildinfo.txt',
         'mv buildinfo.txt ./' + result + '/',
         'yes | cp -vr ./' + result + '/. "$${CI_WORKSPACE}/' + result + '/"',
         'ls -l "$${CI_WORKSPACE}/' + result + '"',
