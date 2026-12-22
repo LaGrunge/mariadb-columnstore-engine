@@ -14,11 +14,10 @@
 //   prMatrix       — what every pull request pays for.  Deliberately small.
 //   nightlyMatrix  — the broad matrix (all platforms, extra servers,
 //                    sanitizers, clang/libc++/gcc-toolset, regression,
-//                    upgrade).  Currently EMPTY: only designed for.  Its
-//                    entries need a schedule of their own (see below).
+//                    upgrade).  Currently EMPTY: only designed for.
 //
-// The prMatrix workflows also run every night on the default branch, through
-// their `crons:` below.
+// Every workflow also runs nightly on the default branch, through its
+// `crons:` below.
 //
 // Workflow topology (one workflow per matrix entry):
 //
@@ -552,21 +551,18 @@ local Pipeline(spec) = {
     submodules: { skip: ['storage/rocksdb/rocksdb', 'wsrep-lib'] },
   }],
 
-  // The PR workflows also run every night on the default branch, so the
-  // durations of their stages are measured on the same tree every day (the
-  // baseline the CI server's own features are judged against), and the
-  // compiler cache is warm for the next pull request.  The server owns the
-  // schedule: it reads it from this file on a push to the default branch.
-  [if spec.event == 'pull_request' then 'crons']: {
+  // Every workflow also runs nightly on the default branch.  For the PR ones
+  // that measures their stages on the same tree every day (the baseline the CI
+  // server's own features are judged against) and keeps the compiler cache warm
+  // for the next pull request.  The server owns the schedule: it reads it from
+  // this file on a push to the default branch.
+  crons: {
     nightly: { schedule: '30 0 * * *' },
   },
 
   when: [
     if event == 'pull_request'
     then { event: ['pull_request', 'manual'], branch: current_branch }
-    // NB: no `cron:` key, so a cron pipeline here matches ANY cron job
-    // configured for the repo. Add `cron: '<job name>'` once more than one
-    // schedule exists (Woodpecker matches the job name literally).
     else { event: ['cron'], branch: current_branch },
   ],
 
@@ -684,9 +680,7 @@ local prMatrix = [
 // platform/server sweep, the sanitizer and compiler variants via
 // buildKey/envKey, the `upgrade` and `regression` test groups, the `latest`
 // publish that only fires on `event: 'cron'`).  Turning nightly on is a
-// matter of listing the entries here and giving them a schedule: Pipeline()
-// declares `crons:` only for pull_request entries, so a cron entry needs its
-// own (or a cron job in the repository settings), e.g.:
+// matter of listing the entries here, e.g.:
 //
 //   local nightlyMatrix = [
 //     { platform: p, server: '10.6-enterprise', event: 'cron',
