@@ -31,7 +31,8 @@
 //                                workspace result dir
 //   5. publish-*               — aws s3 sync the result dir to cspkg
 //   6. test groups             — smoke / cmapi / mtr (see testGroups below);
-//                                each group is <run> + <log> + publish-<log>
+//                                each group is <run> + <log> + publish-<log>;
+//                                the last group's logs also after a cancel
 //
 // Every test group installs the packages the pipeline just published, so
 // the publish steps are load-bearing, not just artefact retention.
@@ -477,11 +478,22 @@ local Pipeline(spec) = {
   } + alwaysRun + tolerate('regression'),
 
   // ---- test step groups -------------------------------------------------
-  local smoke_steps = [pipeline.smoke, pipeline.smokelog, pipeline.publish('smokelog')],
-  local cmapi_steps = [pipeline.cmapitest, pipeline.cmapilog, pipeline.publish('cmapilog')] +
+  // The log step of a group also removes its test container.  In the last
+  // group both log steps are finalizers: they run after a cancel and after the
+  // workflow's own timeout too.  The groups before it keep theirs in place,
+  // as finalizers wait for all other steps: their logs would come, and their
+  // containers go, only once the last group is done.
+  // The timeouts add up to the hour the server gives finalizers at most.
+  local logSteps(group, log) =
+    if group == testGroups[std.length(testGroups) - 1]
+    then [log { on_finish: true, timeout: '45m' }, pipeline.publish(log.name) { on_finish: true, timeout: '15m' }]
+    else [log, pipeline.publish(log.name)],
+
+  local smoke_steps = [pipeline.smoke] + logSteps('smoke', pipeline.smokelog),
+  local cmapi_steps = [pipeline.cmapitest] + logSteps('cmapi', pipeline.cmapilog) +
                       (if platform == 'rockylinux:9' && arch == 'amd64' && server == '10.6-enterprise'
                        then [pipeline.mcs_cli_docs_check] else []),
-  local mtr_steps = [pipeline.mtr, pipeline.mtrlog, pipeline.publish('mtrlog')],
+  local mtr_steps = [pipeline.mtr] + logSteps('mtr', pipeline.mtrlog),
   // The regression chain is serial: the first test waits for the given
   // dependencies, every other test waits for the previous one.  When mtr also
   // runs, regression additionally waits for it, serialising the two heavy
@@ -494,11 +506,11 @@ local Pipeline(spec) = {
                           if i == 0 then regression_first_deps else [regression_tests[i - 1]])
       for i in indexes(regression_tests)
     ] +
-    [pipeline.regressionlog, pipeline.publish('regressionlog')],
+    logSteps('regression', pipeline.regressionlog),
   local upgrade_steps =
     [pipeline.upgrade(mdb_server_versions[i]) for i in indexes(mdb_server_versions)] +
     (if std.length(mdb_server_versions) == 0 then []
-     else [pipeline.upgradelog, pipeline.publish('upgradelog')]),
+     else logSteps('upgrade', pipeline.upgradelog)),
 
   local groupSteps = {
     smoke: smoke_steps,
