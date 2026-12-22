@@ -46,11 +46,7 @@
 //   DRONE_COMMIT        -> CI_COMMIT_SHA
 //   DRONE_SOURCE_BRANCH -> CI_COMMIT_SOURCE_BRANCH
 //   DRONE_REPO          -> CI_REPO
-//   DRONE_STAGE_MACHINE -> CI_MACHINE
 //   /drone/src          -> $CI_WORKSPACE
-
-// Optional-field accessor (std.get() needs jsonnet >= 0.20).
-local field(o, k, d) = if std.objectHas(o, k) then o[k] else d;
 
 local current_branch = 'stable-23.10';
 
@@ -85,8 +81,7 @@ local customEnvCommandsMap = {
   'clang-20': clang('20'),
 };
 
-local customEnvCommands(envkey) =
-  if std.objectHas(customEnvCommandsMap, envkey) then customEnvCommandsMap[envkey] else [];
+local customEnvCommands(envkey) = std.get(customEnvCommandsMap, envkey, []);
 
 // 'Regr' variants are the regression half of the split sanitizer stages.
 // Distinct keys give them their own result path, so the two halves
@@ -102,16 +97,14 @@ local customBuildFlagsMap = {
   'gcc-toolset': '--gcc-toolset-for-rocky-8',
 };
 
-local customBuildFlags(buildKey) =
-  if std.objectHas(customBuildFlagsMap, buildKey) then customBuildFlagsMap[buildKey] else '';
+local customBuildFlags(buildKey) = std.get(customBuildFlagsMap, buildKey, '');
 
 // errorprone if we pass --custom-cmake-flags twice, the last one will win
 local customBootstrapParamsMap = {
   //'ubuntu:24.04': "--custom-cmake-flags '-DCOLUMNSTORE_ASAN_FOR_UNITTESTS=YES'",
 };
 
-local customBootstrapParams(platform) =
-  if std.objectHas(customBootstrapParamsMap, platform) then customBootstrapParamsMap[platform] else '';
+local customBootstrapParams(platform) = std.get(customBootstrapParamsMap, platform, '');
 
 local default_upgrade_versions = ['10.6.15-10', '10.6.24-20'];
 local default_arch_versions = {
@@ -144,20 +137,6 @@ local mtr_step_timeout = '18000';  // 5h; ASan full suite runs ~4h sometimes
 local cmapi_step_timeout = '3600';  // 1h; ~15m under ASan
 local upgrade_step_timeout = '3600';  // 1h; normally minutes
 local regression_step_timeout = '10800';  // 3h per regression test: slow for sanitizer builds
-
-// Plain echo, no OSC-8 hyperlink. Drone could emit one because it substituted
-// its ${DRONE_*} vars at config time, leaving the escape sequence safely inside
-// shell single quotes. Here the CI_* vars have to be expanded by the shell at
-// runtime, which needs double quotes -- and the `\\` that OSC-8 needs before the
-// closing quote is collapsed to a single `\` on its way to the shell, so it
-// escaped the quote instead and the step died with "unterminated quoted string".
-// The URL alone carries the same information and survives any quoting, so the
-// escape sequence is not worth the fragility. `$` in the URL is written %24 for
-// the same reason: nothing then needs escaping at all.
-local echo_running_on = [
-  'echo running on $${CI_MACHINE}',
-  'echo "https://us-east-1.console.aws.amazon.com/ec2/home?region=us-east-1#Instances:search=:$${CI_MACHINE};v=3;%24case=tags:true%5C,client:false;%24regex=tags:false%5C,client:false;sort=desc:launchTime"',
-];
 
 local awsEnv = {
   AWS_ACCESS_KEY_ID: { from_secret: 'aws_access_key_id' },
@@ -206,12 +185,12 @@ local sccacheEnv = [
 local Pipeline(spec) = {
   local platform = spec.platform,
   local server = spec.server,
-  local arch = field(spec, 'arch', 'amd64'),
+  local arch = std.get(spec, 'arch', 'amd64'),
   local event = spec.event,
-  local buildKey = field(spec, 'buildKey', ''),
-  local envKey = field(spec, 'envKey', ''),
-  local testGroups = field(spec, 'testGroups', ['smoke', 'cmapi', 'mtr']),
-  local ignoreFailure = field(spec, 'ignoreFailure', ['test400.sh']),
+  local buildKey = std.get(spec, 'buildKey', ''),
+  local envKey = std.get(spec, 'envKey', ''),
+  local testGroups = std.get(spec, 'testGroups', ['smoke', 'cmapi', 'mtr']),
+  local ignoreFailure = std.get(spec, 'ignoreFailure', ['test400.sh']),
 
   local pkg_format = if std.split(platform, ':')[0] == 'rockylinux' then 'rpm' else 'deb',
   local img = if platform == 'rockylinux:8' then platform else 'detravi/' + std.strReplace(platform, '/', '-'),
