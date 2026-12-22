@@ -127,20 +127,19 @@ local upgrade_test_lists = {
   'ubuntu26.04': default_arch_versions,
 };
 
-// Normalise signal-killed exits (>=128) to 1 so the step records a plain
-// failure instead of a killed status; `failure: ignore` then suppresses
-// pipeline failure while the step itself remains red (visible in the UI).
-local normaliseKilledExit = ' || { ec=$?; [ $ec -ge 128 ] && exit 1; exit $ec; }';
-
-// Per-step hard time limits (seconds). A hung command then fails red with its
-// logs still collected by the corresponding *log step, instead of stalling
-// the stage until the CI-wide limit kills it with no diagnostics.
-local prepare_step_timeout = '1800';  // 30m; package installs normally ~10m
-local smoke_step_timeout = '1800';  // 30m; normally minutes
-local mtr_step_timeout = '18000';  // 5h; ASan full suite runs ~4h sometimes
-local cmapi_step_timeout = '3600';  // 1h; ~15m under ASan
-local upgrade_step_timeout = '3600';  // 1h; normally minutes
-local regression_step_timeout = '10800';  // 3h per regression test: slow for sanitizer builds
+// Time limits.  The server stops a step past its `timeout:` and marks it
+// `timeout`; the *log step after it still collects its logs.  Each limit holds
+// the container's preparation and the test itself.
+local step_timeout = {
+  smoke: '1h',  // normally minutes
+  mtr: '5h30m',  // ASan full suite runs ~4h sometimes
+  cmapi: '1h30m',  // ~15m under ASan
+  upgrade: '1h30m',  // normally minutes
+  regression: '3h30m',  // per regression test: slow for sanitizer builds
+};
+// The preparation keeps a shorter limit of its own inside the step, so that a
+// hung package install does not take the hours meant for the test.
+local prepare_timeout = '1800';  // 30m; package installs normally ~10m
 
 local awsEnv = {
   AWS_ACCESS_KEY_ID: { from_secret: 'aws_access_key_id' },
@@ -219,7 +218,6 @@ local Pipeline(spec) = {
   // A step whose failure is tolerated must still be visibly red, hence
   // `failure: ignore` rather than a swallowed exit code.
   local tolerate(name) = if ignored(name) then { failure: 'ignore' } else {},
-  local tolerateExit(name) = if ignored(name) then normaliseKilledExit else '',
 
   // Log-collecting steps run whether or not the tested step passed.
   local alwaysRun = { when: [{ status: ['success', 'failure'] }] },
@@ -297,7 +295,7 @@ local Pipeline(spec) = {
   local getContainerName(stepname) = stepname + '-' + result + '${CI_PIPELINE_NUMBER}',
 
   local prepareTestContainer(containerName, do_setup, do_install, do_install_builddeps) =
-    'sh -c "apk add bash && timeout ' + prepare_step_timeout + ' ' + get_build_command('prepare_test_container.sh') +
+    'sh -c "apk add bash && timeout ' + prepare_timeout + ' ' + get_build_command('prepare_test_container.sh') +
     ' --container-name ' + containerName +
     ' --docker-image ' + img +
     ' --result-path ' + result +
@@ -317,15 +315,14 @@ local Pipeline(spec) = {
   // ---- test steps -------------------------------------------------------
   smoke:: {
     name: 'smoke',
+    timeout: step_timeout.smoke,
     depends_on: ['publish-pkg'],
     image: 'docker:28.2.2',
     volumes: [dockerSocket],
     commands: [
       prepareTestContainer(getContainerName('smoke'), true, true, true),
-      'timeout ' + smoke_step_timeout + ' ' +
       get_build_command('run_smoke.sh') +
-      ' --container-name ' + getContainerName('smoke') +
-      tolerateExit('smoke'),
+      ' --container-name ' + getContainerName('smoke'),
     ],
   } + tolerate('smoke'),
 
@@ -339,6 +336,7 @@ local Pipeline(spec) = {
 
   cmapitest:: {
     name: 'cmapi-test',
+    timeout: step_timeout.cmapi,
     depends_on: ['publish-cmapi-build'],
     image: 'docker:git',
     volumes: [dockerSocket],
@@ -348,11 +346,9 @@ local Pipeline(spec) = {
     commands: [
       prepareTestContainer(getContainerName('cmapi'), true, true, true),
       'apk add bash && ' +
-      'timeout ' + cmapi_step_timeout + ' ' +
       get_build_command('run_cmapi_test.sh') +
       ' --container-name ' + getContainerName('cmapi') +
-      ' --pkg-format ' + pkg_format +
-      tolerateExit('cmapi-test'),
+      ' --pkg-format ' + pkg_format,
     ],
   } + tolerate('cmapi-test'),
 
@@ -379,6 +375,7 @@ local Pipeline(spec) = {
 
   mtr:: {
     name: 'mtr',
+    timeout: step_timeout.mtr,
     // Serialised behind smoke on purpose: both drive a container on the same
     // runner, and a broken build should surface as a smoke failure first.
     // Guarded like regression's mtr dependency: a testGroups list without
@@ -391,15 +388,13 @@ local Pipeline(spec) = {
     commands: [
       prepareTestContainer(getContainerName('mtr'), true, true, true),
       'apk add bash && ' +
-      'timeout ' + mtr_step_timeout + ' ' +
       get_build_command('run_mtr.sh') +
       ' --container-name ' + getContainerName('mtr') +
       ' --distro ' + platform +
       ' --run-as-extern' +
       ' --triggering-event ' + event +
       ' --full-mtr ${MTR_FULL_SUITE}' +
-      (if std.endsWith(result, 'ASan') then ' --run-as-extern' else '') +
-      tolerateExit('mtr'),
+      (if std.endsWith(result, 'ASan') then ' --run-as-extern' else ''),
     ],
   } + tolerate('mtr'),
 
@@ -413,6 +408,7 @@ local Pipeline(spec) = {
 
   upgrade(version):: {
     name: 'upgrade-test-from-' + version,
+    timeout: step_timeout.upgrade,
     depends_on: ['publish-pkg', 'publish-cmapi-build'],
     image: 'docker:28.2.2',
     volumes: [dockerSocket],
@@ -421,13 +417,12 @@ local Pipeline(spec) = {
     },
     commands: [
       prepareTestContainer(getContainerName('upgrade') + version, false, false, false),
-      'timeout ' + upgrade_step_timeout + ' ' +
       execInnerDocker(
         'bash -c "./upgrade_setup_' + pkg_format + '.sh ' +
         version + ' ' + result + ' ' + arch + ' ' + repo_pkg_url_no_res +
         ' $${UPGRADE_TOKEN} ' + server + '"',
         getContainerName('upgrade') + version
-      ) + tolerateExit('upgrade'),
+      ),
     ],
   } + tolerate('upgrade'),
 
@@ -444,6 +439,7 @@ local Pipeline(spec) = {
 
   regression(name, depends_on):: {
     name: name,
+    timeout: step_timeout.regression,
     depends_on: depends_on,
     image: 'docker:git',
     volumes: [dockerSocket],
@@ -462,15 +458,13 @@ local Pipeline(spec) = {
       'echo "$REGRESSION_REF"',
 
       'apk add bash && ' +
-      'timeout ' + regression_step_timeout + ' ' +
       get_build_command('run_regression.sh') +
       ' --container-name ' + getContainerName('regression') +
       ' --test-name ' + name +
       (if ignored(name) || ignored('regression') then ' --ignore-cores' else '') +
       ' --distro ' + platform +
       ' --regression-branch $REGRESSION_REF' +
-      ' --regression-timeout $${REGRESSION_TIMEOUT}' +
-      (if ignored(name) || ignored('regression') then normaliseKilledExit else ''),
+      ' --regression-timeout $${REGRESSION_TIMEOUT}',
     ],
   } + alwaysRun + (if ignored(name) || ignored('regression') then { failure: 'ignore' } else {}),
 
