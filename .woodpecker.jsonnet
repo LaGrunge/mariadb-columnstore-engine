@@ -227,27 +227,46 @@ local Pipeline(spec) = {
   // `failure: ignore` rather than a swallowed exit code.
   local tolerate(name) = if ignored(name) then { failure: 'ignore' } else {},
 
-  // Log-collecting steps run whether or not the tested step passed.
+  // Log-collecting steps run whether or not the tested step passed.  If one of
+  // them fails, a restart runs the test again with it, whose container is gone.
   local alwaysRun = { when: [{ status: ['success', 'failure'] }] },
+
+  // These run after a failure too, but need nothing of the steps before them but
+  // files: a restart runs them again without the others.
+  local alone = { on_restart: 'alone' },
 
   // The tests install what is published, in a container of their own: of the
   // steps before them they need no files, only the checkout.
   local checkoutOnly = { inputs: [], outputs: {} },
 
   // A *log step copies the logs and cores of the test container to <result>/,
-  // which has to be there.  Cores apart: if they are too large to be kept, the
-  // logs still are.
+  // which has to be there.  Three outputs, as one over a limit is not kept as a
+  // whole: the stacks and sanitizer reports, the cores, and all else.  The names
+  // are those core_dumps/*.sh give them.
+  local core = result + '/core/*_core_dump.*',
+  local crashFiles = [
+    core + '.dump',
+    core + '.html',
+    result + '/core/asan[._]*',
+    result + '/core/ubsan[._]*',
+    result + '/**/*_callstacks.txt',
+  ],
+  local without(paths) = ['!' + p for p in paths],
   local collectsLogs = {
     inputs: [],
     commands: ['mkdir -p ' + result] + super.commands,
-    outputs: { logs: [result, '!' + result + '/core'], cores: result + '/core' },
+    outputs: {
+      crash: { path: crashFiles, keep: '30d' },
+      cores: { path: [core] + without(crashFiles), keep: '3d' },
+      logs: [result] + without([core] + crashFiles),
+    },
   },
 
   publishLogs(anchor):: pipeline.publish(anchor) {
-    inputs: [{ step: anchor, output: o, optional: true } for o in ['logs', 'cores']],
+    inputs: [{ step: anchor, output: o, optional: true } for o in ['logs', 'crash', 'cores']],
     commands: ['mkdir -p ' + result] + super.commands,
     outputs: {},
-  },
+  } + alone,
 
   publish(anchor, nameSuffix='', eventPath=eventDir):: {
     name: 'publish-' + anchor + nameSuffix,
@@ -493,11 +512,13 @@ local Pipeline(spec) = {
       ' --regression-branch $REGRESSION_REF' +
       ' --regression-timeout $${REGRESSION_TIMEOUT}',
     ],
-  } + checkoutOnly + alwaysRun + (if ignored(name) || ignored('regression') then { failure: 'ignore' } else {}),
+  } + checkoutOnly + alwaysRun + alone + (if ignored(name) || ignored('regression') then { failure: 'ignore' } else {}),
 
+  // All tests of the chain share one container: if this fails, a restart runs
+  // all of them again.
   regressionlog:: {
     name: 'regressionlog',
-    depends_on: [regression_tests[std.length(regression_tests) - 1]],
+    depends_on: regression_tests,
     image: 'docker:28.2.2',
     volumes: [dockerSocket],
     commands: [reportTestStage(getContainerName('regression'), 'regression')],
