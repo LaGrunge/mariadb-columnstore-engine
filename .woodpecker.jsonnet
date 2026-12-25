@@ -34,6 +34,11 @@
 //                                each group is <run> + <log> + publish-<log>;
 //                                the last group's logs also after a cancel
 //
+// The steps of the test groups name their `inputs`, so a restart of the failed
+// workflows goes on at the test that failed, on any agent: from a clean
+// checkout, with the packages the first run published.  A step before them
+// names none: if one of those failed, its workflow runs from the start.
+//
 // Every test group installs the packages the pipeline just published, so
 // the publish steps are load-bearing, not just artefact retention.
 //
@@ -42,7 +47,8 @@
 // ("cmapi-build", "publish-pkg").
 //
 // Env var mapping from Drone (used throughout):
-//   DRONE_BUILD_NUMBER  -> CI_PIPELINE_NUMBER
+//   DRONE_BUILD_NUMBER  -> CI_PIPELINE_NUMBER; CI_PIPELINE_FIRST_NUMBER for
+//                          what is published, the same in all restarts of a run
 //   DRONE_COMMIT        -> CI_COMMIT_SHA
 //   DRONE_SOURCE_BRANCH -> CI_COMMIT_SOURCE_BRANCH
 //   DRONE_REPO          -> CI_REPO
@@ -207,7 +213,8 @@ local Pipeline(spec) = {
                  (if buildKey != '' then '_' + buildKey else ''),
 
   local branchp = current_branch + '/',
-  local eventDir = event + '/${CI_PIPELINE_NUMBER}',
+  // Of the first run: a restart installs the packages that one published.
+  local eventDir = event + '/${CI_PIPELINE_FIRST_NUMBER}',
 
   local packages_url = pkgsUrlRoot + '/' + branchp + eventDir + '/' + server,
   local repo_pkg_url_no_res = pkgsUrlRoot + '/' + branchp + eventDir + '/' + server + '/' + arch + '/',
@@ -220,8 +227,46 @@ local Pipeline(spec) = {
   // `failure: ignore` rather than a swallowed exit code.
   local tolerate(name) = if ignored(name) then { failure: 'ignore' } else {},
 
-  // Log-collecting steps run whether or not the tested step passed.
+  // Log-collecting steps run whether or not the tested step passed.  If one of
+  // them fails, a restart runs the test again with it, whose container is gone.
   local alwaysRun = { when: [{ status: ['success', 'failure'] }] },
+
+  // These run after a failure too, but need nothing of the steps before them but
+  // files: a restart runs them again without the others.
+  local alone = { on_restart: 'alone' },
+
+  // The tests install what is published, in a container of their own: of the
+  // steps before them they need no files, only the checkout.
+  local checkoutOnly = { inputs: [], outputs: {} },
+
+  // A *log step copies the logs and cores of the test container to <result>/,
+  // which has to be there.  Three outputs, as one over a limit is not kept as a
+  // whole: the stacks and sanitizer reports, the cores, and all else.  The names
+  // are those core_dumps/*.sh give them.
+  local core = result + '/core/*_core_dump.*',
+  local crashFiles = [
+    core + '.dump',
+    core + '.html',
+    result + '/core/asan[._]*',
+    result + '/core/ubsan[._]*',
+    result + '/**/*_callstacks.txt',
+  ],
+  local without(paths) = ['!' + p for p in paths],
+  local collectsLogs = {
+    inputs: [],
+    commands: ['mkdir -p ' + result] + super.commands,
+    outputs: {
+      crash: { path: crashFiles, keep: '30d' },
+      cores: { path: [core] + without(crashFiles), keep: '3d' },
+      logs: [result] + without([core] + crashFiles),
+    },
+  },
+
+  publishLogs(anchor):: pipeline.publish(anchor) {
+    inputs: [{ step: anchor, output: o, optional: true } for o in ['logs', 'crash', 'cores']],
+    commands: ['mkdir -p ' + result] + super.commands,
+    outputs: {},
+  } + alone,
 
   publish(anchor, nameSuffix='', eventPath=eventDir):: {
     name: 'publish-' + anchor + nameSuffix,
@@ -325,7 +370,7 @@ local Pipeline(spec) = {
       get_build_command('run_smoke.sh') +
       ' --container-name ' + getContainerName('smoke'),
     ],
-  } + tolerate('smoke'),
+  } + checkoutOnly + tolerate('smoke'),
 
   smokelog:: {
     name: 'smokelog',
@@ -333,7 +378,7 @@ local Pipeline(spec) = {
     image: 'docker:28.2.2',
     volumes: [dockerSocket],
     commands: [reportTestStage(getContainerName('smoke'), 'smoke')],
-  } + alwaysRun + tolerate('smoke'),
+  } + collectsLogs + alwaysRun + tolerate('smoke'),
 
   cmapitest:: {
     name: 'cmapi-test',
@@ -351,7 +396,7 @@ local Pipeline(spec) = {
       ' --container-name ' + getContainerName('cmapi') +
       ' --pkg-format ' + pkg_format,
     ],
-  } + tolerate('cmapi-test'),
+  } + checkoutOnly + tolerate('cmapi-test'),
 
   cmapilog:: {
     name: 'cmapilog',
@@ -359,7 +404,7 @@ local Pipeline(spec) = {
     image: 'docker:28.2.2',
     volumes: [dockerSocket],
     commands: [reportTestStage(getContainerName('cmapi'), 'cmapi')],
-  } + alwaysRun + tolerate('cmapi-test'),
+  } + collectsLogs + alwaysRun + tolerate('cmapi-test'),
 
   mcs_cli_docs_check:: {
     name: 'mcs-cli-docs-check',
@@ -372,7 +417,7 @@ local Pipeline(spec) = {
       get_build_command('check_mcs_cli_docs.sh') +
       ' --container-name ' + getContainerName('cmapi-docs'),
     ],
-  },
+  } + checkoutOnly,
 
   mtr:: {
     name: 'mtr',
@@ -397,7 +442,7 @@ local Pipeline(spec) = {
       ' --full-mtr ${MTR_FULL_SUITE}' +
       (if std.endsWith(result, 'ASan') then ' --run-as-extern' else ''),
     ],
-  } + tolerate('mtr'),
+  } + checkoutOnly + tolerate('mtr'),
 
   mtrlog:: {
     name: 'mtrlog',
@@ -405,7 +450,7 @@ local Pipeline(spec) = {
     image: 'docker:28.2.2',
     volumes: [dockerSocket],
     commands: [reportTestStage(getContainerName('mtr'), 'mtr')],
-  } + alwaysRun + tolerate('mtr'),
+  } + collectsLogs + alwaysRun + tolerate('mtr'),
 
   upgrade(version):: {
     name: 'upgrade-test-from-' + version,
@@ -425,7 +470,7 @@ local Pipeline(spec) = {
         getContainerName('upgrade') + version
       ),
     ],
-  } + tolerate('upgrade'),
+  } + checkoutOnly + tolerate('upgrade'),
 
   upgradelog:: {
     name: 'upgradelog',
@@ -436,7 +481,7 @@ local Pipeline(spec) = {
       function(ver) reportTestStage(getContainerName('upgrade') + ver, 'upgrade_' + ver),
       mdb_server_versions
     ),
-  } + alwaysRun + tolerate('upgrade'),
+  } + collectsLogs + alwaysRun + tolerate('upgrade'),
 
   regression(name, depends_on):: {
     name: name,
@@ -467,15 +512,17 @@ local Pipeline(spec) = {
       ' --regression-branch $REGRESSION_REF' +
       ' --regression-timeout $${REGRESSION_TIMEOUT}',
     ],
-  } + alwaysRun + (if ignored(name) || ignored('regression') then { failure: 'ignore' } else {}),
+  } + checkoutOnly + alwaysRun + alone + (if ignored(name) || ignored('regression') then { failure: 'ignore' } else {}),
 
+  // All tests of the chain share one container: if this fails, a restart runs
+  // all of them again.
   regressionlog:: {
     name: 'regressionlog',
-    depends_on: [regression_tests[std.length(regression_tests) - 1]],
+    depends_on: regression_tests,
     image: 'docker:28.2.2',
     volumes: [dockerSocket],
     commands: [reportTestStage(getContainerName('regression'), 'regression')],
-  } + alwaysRun + tolerate('regression'),
+  } + collectsLogs + alwaysRun + tolerate('regression'),
 
   // ---- test step groups -------------------------------------------------
   // The log step of a group also removes its test container.  In the last
@@ -486,8 +533,8 @@ local Pipeline(spec) = {
   // The timeouts add up to the hour the server gives finalizers at most.
   local logSteps(group, log) =
     if group == testGroups[std.length(testGroups) - 1]
-    then [log { on_finish: true, timeout: '45m' }, pipeline.publish(log.name) { on_finish: true, timeout: '15m' }]
-    else [log, pipeline.publish(log.name)],
+    then [log { on_finish: true, timeout: '45m' }, pipeline.publishLogs(log.name) { on_finish: true, timeout: '15m' }]
+    else [log, pipeline.publishLogs(log.name)],
 
   local smoke_steps = [pipeline.smoke] + logSteps('smoke', pipeline.smokelog),
   local cmapi_steps = [pipeline.cmapitest] + logSteps('cmapi', pipeline.cmapilog) +
